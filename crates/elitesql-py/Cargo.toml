@@ -1,6 +1,6 @@
 [package]
 name = "elitesql-py"
-version = "0.1.0"
+version = "0.2.0-beta.1"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 description = "Native PyO3 CPython extension for EliteSQL with zero-JSON conversion and buffer-protocol float32 vectors"

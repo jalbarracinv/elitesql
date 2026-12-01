@@ -4,15 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "elitesql"
-version = "0.1.0"
-description = "EliteSQL: embedded SQL + vector database for Python (ctypes over libelitesql) and sidecar client"
+version = "0.2.0b1"
+description = "EliteSQL: embedded SQL, MVCC, BM25 and HNSW vector database for Python (native PyO3 extension, asyncio, and bundled sidecar CLI)"
 readme = "README.md"
 requires-python = ">=3.9"
 license = "MIT OR Apache-2.0"
 license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
-keywords = ["database", "embedded", "vector-search", "full-text", "sqlite-alternative"]
+keywords = ["database", "embedded", "vector-search", "full-text", "sqlite-alternative", "ai", "rag", "asyncio"]
 classifiers = [
-  "Development Status :: 3 - Alpha",
+  "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",

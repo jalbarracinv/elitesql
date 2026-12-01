@@ -50,14 +50,25 @@ jobs:
         run: |
           /opt/python/cp312-cp312/bin/python -m venv /tmp/smoke
           /tmp/smoke/bin/pip install --quiet bindings/python/dist/*.whl
+          /tmp/smoke/bin/elitesql --help >/dev/null
           cd /tmp && /tmp/smoke/bin/python - <<'PY'
-          import tempfile, pathlib
-          from elitesql import EliteSQL
+          import array, asyncio, pathlib, tempfile
+          from elitesql import AsyncEliteSQL, EliteSQL
           d = tempfile.TemporaryDirectory()
-          with EliteSQL(pathlib.Path(d.name) / "smoke.esql") as db:
-              db.query("CREATE TABLE t (id int AUTO_INCREMENT PRIMARY KEY, name text NOT NULL)")
-              db.query("INSERT INTO t (name) VALUES (%s)", ["wheel"])
+          p = pathlib.Path(d.name) / "smoke.esql"
+          with EliteSQL(p) as db:
+              assert db._native is not None, "expected native PyO3 extension"
+              db.query("CREATE TABLE t (id int AUTO_INCREMENT PRIMARY KEY, name text NOT NULL, emb vector(4))")
+              db.create_vector_index("t", "emb", metric="cosine")
+              vec = array.array("f", [1.0, 0.0, 0.0, 0.0])
+              db.query("INSERT INTO t (name, emb) VALUES (%s, %s)", ["wheel", vec])
               assert db.query("SELECT name FROM t")["rows"] == [["wheel"]]
+              hits = db.search_vector("t", "emb", vec, top_k=1)
+              assert len(hits) == 1 and hits[0]["record"]["name"] == "wheel"
+          async def check_async():
+              async with AsyncEliteSQL(p) as adb:
+                  assert (await adb.query("SELECT count(*) FROM t"))["rows"] == [[1]]
+          asyncio.run(check_async())
           print("wheel-smoke-ok")
           PY
       - uses: actions/upload-artifact@v7
@@ -86,14 +97,25 @@ jobs:
         run: |
           python -m venv /tmp/smoke
           /tmp/smoke/bin/pip install --quiet bindings/python/dist/*.whl
+          /tmp/smoke/bin/elitesql --help >/dev/null
           cd /tmp && /tmp/smoke/bin/python - <<'PY'
-          import tempfile, pathlib
-          from elitesql import EliteSQL
+          import array, asyncio, pathlib, tempfile
+          from elitesql import AsyncEliteSQL, EliteSQL
           d = tempfile.TemporaryDirectory()
-          with EliteSQL(pathlib.Path(d.name) / "smoke.esql") as db:
-              db.query("CREATE TABLE t (id int AUTO_INCREMENT PRIMARY KEY, name text NOT NULL)")
-              db.query("INSERT INTO t (name) VALUES (%s)", ["wheel"])
+          p = pathlib.Path(d.name) / "smoke.esql"
+          with EliteSQL(p) as db:
+              assert db._native is not None, "expected native PyO3 extension"
+              db.query("CREATE TABLE t (id int AUTO_INCREMENT PRIMARY KEY, name text NOT NULL, emb vector(4))")
+              db.create_vector_index("t", "emb", metric="cosine")
+              vec = array.array("f", [1.0, 0.0, 0.0, 0.0])
+              db.query("INSERT INTO t (name, emb) VALUES (%s, %s)", ["wheel", vec])
               assert db.query("SELECT name FROM t")["rows"] == [["wheel"]]
+              hits = db.search_vector("t", "emb", vec, top_k=1)
+              assert len(hits) == 1 and hits[0]["record"]["name"] == "wheel"
+          async def check_async():
+              async with AsyncEliteSQL(p) as adb:
+                  assert (await adb.query("SELECT count(*) FROM t"))["rows"] == [[1]]
+          asyncio.run(check_async())
           print("wheel-smoke-ok")
           PY
       - uses: actions/upload-artifact@v7

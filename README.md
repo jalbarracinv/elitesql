@@ -4,12 +4,12 @@
 
 # EliteSQL
 
-> **Alpha release 0.1.0** — EliteSQL is under active development and its APIs and on-disk format may still change. This README describes the current source tree; a published wheel may lag behind it.
+> **Beta release `0.2.0-beta.1` (`0.2.0b1` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. Minor API refinements may still occur before 1.0.
 
 > **A tiny operational database for AI-native apps.**
-> Records, SQL, concurrent transactions and native ANN in one engine.
+> Records, SQL, concurrent durable transactions, BM25, and native HNSW in one `pip install`.
 
-EliteSQL is an **embedded** database engine (no enforced server, no daemon, no ceremonial tuning) written in Rust and made for **Python** applications first: one `pip install`, one shared library, `import elitesql`. A closed database is a self-contained directory you can copy and move. Rust's `Db::backup()` copies a live database consistently; the backup CLI opens and owns the database for its operation. When several processes need it, or the app runs on another machine, the same binary can [serve it](#multi-worker-and-remote-the-sidecar-mode) over a socket or a port — a deployment option, not a requirement.
+EliteSQL is an **embedded** database engine (no enforced server, no daemon, no ceremonial tuning) written in Rust and built for **Python/AI** applications first: one `pip install elitesql` ships the native PyO3 extension (`abi3-py311`), a `ctypes` fallback, and the `elitesql` CLI/sidecar binary — no Rust toolchain required. A closed database is a self-contained directory you can copy and move. When several processes need it, or the app runs on another machine, the bundled `elitesql serve` binary [serves it](#multi-worker-and-remote-the-sidecar-mode) over a Unix socket or TCP with clean `SIGTERM` shutdown.
 
 It does not compete with big db projects like PostgreSQL or MySQL: it competes against the complexity of operating this tower in a modern app:
 
@@ -17,9 +17,9 @@ It does not compete with big db projects like PostgreSQL or MySQL: it competes a
 SQLite + vector DB + cache + sync layer + files + embeddings metadata
 ```
 
-The [current benchmark](benchmark.md) compares EliteSQL with SQLite at up to ten million records and in a concurrent mini-SaaS workload, including cases where SQLite is faster.
+The [current benchmark](benchmark.md) compares EliteSQL with SQLite across Python/AI workloads (durable async agents + multi-tenant filtered hybrid RAG), durable concurrent transactions (up to **27×**), 10M-row point reads (up to **9.2×**), and isolated Python operations, including where SQLite is still faster.
 
-The promise is opening one database directory and having records, JSON, blobs, indexes, ANN vector search, snapshots and concurrency inside:
+The promise is opening one database directory and having records, JSON, blobs, indexes, BM25, HNSW vector search, snapshots, and `asyncio` concurrency inside:
 
 ```python
 from elitesql import EliteSQL
@@ -31,18 +31,26 @@ db = EliteSQL("app.esql")
 - **Durable concurrent writes without application batching.** In `safe` mode,
   independent transactions share WAL synchronization before acknowledgement.
   The [durable Mini-SaaS comparison](benchmark.md#durable-mini-saas) measured
-  24×/27× SQLite's best tested throughput at 100/500 users on an M5 Mac,
-  including a SQLite FIFO connection-pool control. This advantage requires
-  strict per-commit durability and concurrent writers; it uses more CPU and RAM.
+  **24×/27×** SQLite's best tested throughput at 100/500 users (including a SQLite
+  FIFO control), and the [async AI agent benchmark](benchmark.md#durable-concurrent-agent-state--trace-store)
+  measured **4.6×–7.9×** higher durable throughput with 5×–8× lower p99 latency.
+- **Native vectors & filtered hybrid RAG in one ACID transaction.** `vector(N)`,
+  int8-quantized HNSW, BM25, and RRF (`search_hybrid`) live next to SQL tables —
+  zero sync drift between metadata and embeddings. With zero-copy PyO3 `float32`
+  buffers (`numpy.ndarray` / `array('f')`), [filtered hybrid RAG](benchmark.md#filtered-hybrid-rag-10000-docs-20-workspaces-768-dim-float32)
+  runs **22× faster** (vector) and **9.5× faster** (hybrid RRF) than SQLite.
+- **Fast native Python & `asyncio`.** The PyO3 extension releases the GIL on every
+  call and eliminates JSON serialization overhead; `AsyncEliteSQL` and
+  `AsyncSidecarClient` plug cleanly into FastAPI, Uvicorn, LangGraph, and MCP servers.
 - **Concurrent transaction preparation.** SQLite permits one writer at a time. EliteSQL uses MVCC and optimistic validation: writers stage transactions in parallel, then coordinate publication at commit. Snapshots preserve stable reads while other transactions commit.
-- **Native vectors**: `vector<float32, N>` and an HNSW index as a first-class type, not a bolted-on extension.
 - **A bounded resource footprint.** SQL operators, scalar/text/vector indexes,
   recovery and maintenance share an explicit database-wide memory budget.
   Immutable index bases are paged through read-only `mmap`; large sorts,
   aggregates and unindexed joins spill instead of assuming that RAM scales with
   the database.
-- **Fail-safe by design.** Checksummed WAL, atomic manifest with a fallback (`manifest.prev`), idempotent replay and automatic recovery: after a crash, the database opens to the last fully committed state. A commit is either fully visible or not visible at all.
-- **Small surface.** CRUD, filters, indexes, transactions, snapshots. Not a PostgreSQL recreation.
+- **Fail-safe with fast deploys & crash recovery.** Checksummed WAL, atomic
+  manifest with fallback (`manifest.prev`), clean `SIGTERM` shutdown in ~39 ms
+  (0 warnings), and millisecond incremental crash catch-up for secondary and BM25 indexes.
 
 ## Current status
 
@@ -277,16 +285,30 @@ Replacing an embedding is a plain `UPDATE`; the index follows the committed
 row. Vector, filter and text search also work over the sidecar with the same
 method names.
 
-### Snapshots and threads
+### Snapshots, threads, and `asyncio`
 
-`EliteSQL` is thread-safe and `ctypes` releases the GIL on every call, so
-Python threads read and write in parallel. A snapshot is a stable read
-position while others keep committing:
+`EliteSQL` is thread-safe and releases the GIL on every engine call, so Python threads read and write in parallel. A snapshot is a stable read position while others keep committing:
 
 ```python
 with db.snapshot() as snap:
     before = snap.scan("users")          # every row as of this instant
     one = snap.get("users", new["id"])   # physical key returned by tx.insert(), not the SQL integer
+```
+
+For FastAPI, Uvicorn, LangGraph, PydanticAI, and MCP servers, use `AsyncEliteSQL` (embedded, non-blocking via GIL-releasing worker threads) or `AsyncSidecarClient` (native `asyncio` Unix/TCP sockets):
+
+```python
+from elitesql import AsyncEliteSQL, AsyncSidecarClient
+
+async with AsyncEliteSQL("app.esql", durability="safe") as db:
+    async with db.transaction() as tx:
+        await tx.query("INSERT INTO notes (body, workspace) VALUES (%s, %s)", ["hello", "acme"])
+    hits = await db.search_hybrid("notes", text=("body", "hello"), vector=("emb", query_vec), top_k=5)
+
+async with AsyncSidecarClient("/tmp/elitesql.sock") as client:
+    async with client.streaming_cursor("SELECT id, body FROM notes", batch_rows=512) as rows:
+        async for row in rows:
+            consume(row)
 ```
 
 ### Multiple processes: gunicorn, uwsgi, cron jobs
@@ -329,7 +351,9 @@ db.query("""
 ## CLI
 
 The `elitesql` command creates, inspects, checks, backs up, repairs and serves
-databases. Install it once from the checkout (needs the Rust toolchain):
+databases. **It is bundled inside the Python wheel** (`pip install elitesql`
+provides both `elitesql` and `python -m elitesql` with no Rust toolchain needed).
+To install it directly from a Rust checkout instead:
 
 ```bash
 cargo install --locked --path crates/elitesql-cli   # copies it to ~/.cargo/bin
