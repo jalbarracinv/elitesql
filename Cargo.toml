@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/elitesql-core", "crates/elitesql-ffi", "crates/elitesql-cli"]
+exclude = ["crates/elitesql-py"]
 
 [workspace.package]
 version = "0.1.0"

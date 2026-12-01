@@ -1,0 +1,619 @@
+"""Asyncio clients for EliteSQL (embedded and sidecar).
+
+Designed for FastAPI, Uvicorn, LangGraph, PydanticAI, and MCP servers:
+
+- ``AsyncEliteSQL`` wraps the embedded engine and offloads each call via
+  ``asyncio.to_thread``. Both the native PyO3 extension and the ctypes backend
+  release the GIL on every call, so concurrent coroutines execute in parallel
+  inside Rust without blocking the event loop.
+
+- ``AsyncSidecarClient`` speaks directly to ``elitesql serve`` over
+  ``asyncio.open_unix_connection`` or ``asyncio.open_connection`` with zero
+  thread-pool overhead.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import random
+from typing import Any, AsyncIterator, Awaitable, Callable, Optional, TypeVar
+
+from . import (
+    EliteSQL,
+    EliteSQLError,
+    _decode_record,
+    _decode_result,
+    _encode_param,
+    _encode_params,
+)
+
+T = TypeVar("T")
+
+__all__ = [
+    "AsyncEliteSQL",
+    "AsyncTransaction",
+    "AsyncSidecarClient",
+    "AsyncSidecarTransaction",
+    "AsyncSidecarQueryCursor",
+]
+
+
+def _encode_vector_for_json(vector: Any) -> list[float]:
+    if isinstance(vector, list):
+        return vector
+    if hasattr(vector, "tolist"):
+        return vector.tolist()
+    return [float(x) for x in vector]
+
+
+class AsyncEliteSQL:
+    """Asyncio interface to an embedded EliteSQL database."""
+
+    def __init__(
+        self,
+        path: str | os.PathLike,
+        durability: Optional[str] = None,
+        read_only: bool = False,
+        lib_path: Optional[str] = None,
+        memory: Optional[dict[str, Any]] = None,
+        full_fsync: bool = False,
+    ):
+        self._db = EliteSQL(
+            path,
+            durability=durability,
+            read_only=read_only,
+            lib_path=lib_path,
+            memory=memory,
+            full_fsync=full_fsync,
+        )
+
+    async def __aenter__(self) -> "AsyncEliteSQL":
+        return self
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        await asyncio.to_thread(self._db.close)
+
+    async def query(self, sql: str, params: Any = None) -> Any:
+        return await asyncio.to_thread(self._db.query, sql, params)
+
+    async def create_vector_index(
+        self,
+        table: str,
+        column: str,
+        metric: str = "cosine",
+        mode: str = "sync",
+        m: Optional[int] = None,
+        ef_construction: Optional[int] = None,
+        quantized: bool = False,
+    ) -> None:
+        await asyncio.to_thread(
+            self._db.create_vector_index,
+            table,
+            column,
+            metric,
+            mode,
+            m,
+            ef_construction,
+            quantized,
+        )
+
+    async def create_text_index(self, table: str, column: str) -> None:
+        await asyncio.to_thread(self._db.create_text_index, table, column)
+
+    async def search_vector(
+        self,
+        table: str,
+        column: str,
+        vector: Any,
+        top_k: int = 10,
+        filter: Optional[dict[str, Any]] = None,
+        ef_search: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._db.search_vector, table, column, vector, top_k, filter, ef_search
+        )
+
+    async def search_text(
+        self,
+        table: str,
+        column: str,
+        query: str,
+        top_k: int = 10,
+        filter: Optional[dict[str, Any]] = None,
+        columns: Optional[list[str]] = None,
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._db.search_text, table, column, query, top_k, filter, columns
+        )
+
+    async def search_hybrid(
+        self,
+        table: str,
+        text: Optional[tuple[str, str]] = None,
+        vector: Optional[tuple[str, Any]] = None,
+        top_k: int = 10,
+        filter: Optional[dict[str, Any]] = None,
+        ef_search: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        return await asyncio.to_thread(
+            self._db.search_hybrid, table, text, vector, top_k, filter, ef_search
+        )
+
+    async def checkpoint(self) -> None:
+        await asyncio.to_thread(self._db.checkpoint)
+
+    async def compact(self) -> None:
+        await asyncio.to_thread(self._db.compact)
+
+    def transaction(self) -> "AsyncTransaction":
+        return AsyncTransaction(self._db)
+
+    async def run_transaction(
+        self,
+        operation: Callable[["AsyncTransaction"], Awaitable[T]],
+        retries: int = 3,
+    ) -> T:
+        if retries < 0:
+            raise ValueError("retries must be >= 0")
+        for attempt in range(retries + 1):
+            try:
+                async with self.transaction() as tx:
+                    return await operation(tx)
+            except EliteSQLError as error:
+                if error.code != EliteSQLError.CONFLICT_RETRY or attempt >= retries:
+                    raise
+                await asyncio.sleep(random.uniform(0.0005, 0.002 * (attempt + 1)))
+        raise AssertionError("unreachable")
+
+
+class AsyncTransaction:
+    """Async context manager for an embedded EliteSQL transaction."""
+
+    def __init__(self, db: EliteSQL):
+        self._db = db
+        self._tx = None
+
+    async def __aenter__(self) -> "AsyncTransaction":
+        self._tx = await asyncio.to_thread(self._db.transaction)
+        return self
+
+    async def __aexit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
+        if self._tx is None:
+            return
+        tx = self._tx
+        self._tx = None
+        if exc_type is None:
+            await asyncio.to_thread(tx.commit)
+        else:
+            await asyncio.to_thread(tx.rollback)
+
+    def _require(self):
+        if self._tx is None:
+            raise EliteSQLError(8, "transaction is not active")
+        return self._tx
+
+    async def query(self, sql: str, params: Any = None) -> Any:
+        tx = self._require()
+        return await asyncio.to_thread(tx.query, sql, params)
+
+    async def insert(self, table: str, record: dict[str, Any]) -> dict[str, Any]:
+        tx = self._require()
+        return await asyncio.to_thread(tx.insert, table, record)
+
+    async def get(self, table: str, id: str) -> Optional[dict[str, Any]]:
+        tx = self._require()
+        return await asyncio.to_thread(tx.get, table, id)
+
+    async def update(self, table: str, id: str, patch: dict[str, Any]) -> None:
+        tx = self._require()
+        await asyncio.to_thread(tx.update, table, id, patch)
+
+    async def delete(self, table: str, id: str) -> bool:
+        tx = self._require()
+        return await asyncio.to_thread(tx.delete, table, id)
+
+    async def commit(self) -> int:
+        tx = self._require()
+        self._tx = None
+        return await asyncio.to_thread(tx.commit)
+
+    async def rollback(self) -> None:
+        if self._tx is not None:
+            tx = self._tx
+            self._tx = None
+            await asyncio.to_thread(tx.rollback)
+
+
+class AsyncSidecarClient:
+    """Native asyncio client for ``elitesql serve`` (Unix socket or TCP)."""
+
+    def __init__(
+        self,
+        socket_path: str | os.PathLike | None = None,
+        *,
+        host: Optional[str] = None,
+        port: Optional[int] = None,
+        token: Optional[str] = None,
+        timeout: Optional[float] = None,
+    ):
+        if socket_path is not None and (host is not None or port is not None):
+            raise ValueError("choose either socket_path or host+port, not both")
+        if socket_path is None and (host is None or port is None):
+            raise ValueError("pass socket_path or host and port")
+        self._socket_path = os.fspath(socket_path) if socket_path is not None else None
+        self._host = host
+        self._port = port
+        self._token = token
+        self._timeout = timeout
+        self._reader: Optional[asyncio.StreamReader] = None
+        self._writer: Optional[asyncio.StreamWriter] = None
+        self._lock = asyncio.Lock()
+        self._next_id = 0
+
+    async def connect(self) -> "AsyncSidecarClient":
+        if self._writer is not None:
+            return self
+        if self._socket_path is not None:
+            coro = asyncio.open_unix_connection(self._socket_path, limit=16 * 1024 * 1024)
+        else:
+            coro = asyncio.open_connection(self._host, self._port, limit=16 * 1024 * 1024)
+        try:
+            self._reader, self._writer = await asyncio.wait_for(coro, timeout=self._timeout)
+        except OSError as exc:
+            raise EliteSQLError(EliteSQLError.IO, f"cannot connect to sidecar: {exc}") from exc
+        if self._socket_path is None and self._token is not None:
+            await self._call({"op": "auth", "token": self._token})
+        return self
+
+    async def __aenter__(self) -> "AsyncSidecarClient":
+        return await self.connect()
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        writer = self._writer
+        self._writer = None
+        self._reader = None
+        if writer is not None:
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except OSError:
+                pass
+
+    async def _call(self, request: dict[str, Any], _locked: bool = True) -> Any:
+        if _locked:
+            async with self._lock:
+                return await self._exchange(request)
+        return await self._exchange(request)
+
+    async def _exchange(self, request: dict[str, Any]) -> Any:
+        if self._writer is None or self._reader is None:
+            await self.connect()
+        assert self._writer is not None and self._reader is not None
+        self._next_id += 1
+        req_id = self._next_id
+        payload = (json.dumps({"id": req_id, **request}, separators=(",", ":")) + "\n").encode()
+        try:
+            self._writer.write(payload)
+            await asyncio.wait_for(self._writer.drain(), timeout=self._timeout)
+            line = await asyncio.wait_for(self._reader.readline(), timeout=self._timeout)
+        except (OSError, asyncio.TimeoutError) as exc:
+            await self.close()
+            raise EliteSQLError(EliteSQLError.IO, f"sidecar I/O error: {exc}") from exc
+        if not line:
+            await self.close()
+            raise EliteSQLError(EliteSQLError.IO, "sidecar closed connection")
+        response = json.loads(line)
+        if response.get("id") != req_id:
+            await self.close()
+            raise EliteSQLError(
+                EliteSQLError.IO,
+                f"sidecar protocol desynchronized (expected id {req_id}, got {response.get('id')})",
+            )
+        if not response.get("ok"):
+            raise EliteSQLError(
+                int(response.get("code", 8)),
+                str(response.get("error", "sidecar error")),
+            )
+        return response.get("result")
+
+    async def ping(self) -> bool:
+        return bool(await self._call({"op": "ping"}))
+
+    async def query(self, sql: str, params: Any = None) -> Any:
+        req: dict[str, Any] = {"op": "query", "sql": sql}
+        if params is not None:
+            req["params"] = _encode_params(params)
+        return _decode_result(await self._call(req))
+
+    def streaming_cursor(
+        self, sql: str, params: Any = None, batch_rows: int = 512
+    ) -> "AsyncSidecarQueryCursor":
+        return AsyncSidecarQueryCursor(self, sql, params, batch_rows)
+
+    def transaction(self) -> "AsyncSidecarTransaction":
+        return AsyncSidecarTransaction(self)
+
+    async def run_transaction(
+        self,
+        operation: Callable[["AsyncSidecarTransaction"], Awaitable[T]],
+        retries: int = 3,
+    ) -> T:
+        if retries < 0:
+            raise ValueError("retries must be >= 0")
+        for attempt in range(retries + 1):
+            try:
+                async with self.transaction() as tx:
+                    return await operation(tx)
+            except EliteSQLError as error:
+                if not error.retry_safe or attempt >= retries:
+                    raise
+                await asyncio.sleep(random.uniform(0.0005, 0.002 * (attempt + 1)))
+        raise AssertionError("unreachable")
+
+    async def create_vector_index(
+        self,
+        table: str,
+        column: str,
+        metric: str = "cosine",
+        mode: str = "sync",
+        quantized: bool = False,
+        ef_construction: Optional[int] = None,
+        ef_search: Optional[int] = None,
+    ) -> None:
+        req: dict[str, Any] = {
+            "op": "create_vector_index",
+            "table": table,
+            "column": column,
+            "metric": metric,
+            "mode": mode,
+            "quantized": quantized,
+        }
+        if ef_construction is not None:
+            req["ef_construction"] = ef_construction
+        if ef_search is not None:
+            req["ef_search"] = ef_search
+        await self._call(req)
+
+    async def create_text_index(self, table: str, column: str) -> None:
+        await self._call({"op": "create_text_index", "table": table, "column": column})
+
+    async def search_vector(
+        self,
+        table: str,
+        column: str,
+        vector: Any,
+        top_k: int = 10,
+        filter: Optional[dict[str, Any]] = None,
+        ef_search: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        req: dict[str, Any] = {
+            "op": "search_vector",
+            "table": table,
+            "column": column,
+            "vector": _encode_vector_for_json(vector),
+            "top_k": top_k,
+        }
+        if filter is not None:
+            req["filter"] = {k: _encode_param(v) for k, v in filter.items()}
+        if ef_search is not None:
+            req["ef_search"] = ef_search
+        hits = await self._call(req)
+        return [{**h, "record": _decode_record(h["record"])} for h in hits]
+
+    async def search_text(
+        self,
+        table: str,
+        column: str,
+        query: str,
+        top_k: int = 10,
+        filter: Optional[dict[str, Any]] = None,
+        columns: Optional[list[str]] = None,
+    ) -> list[dict[str, Any]]:
+        req: dict[str, Any] = {
+            "op": "search_text",
+            "table": table,
+            "column": column,
+            "query": query,
+            "top_k": top_k,
+        }
+        if filter is not None:
+            req["filter"] = {k: _encode_param(v) for k, v in filter.items()}
+        if columns is not None:
+            req["columns"] = list(columns)
+        hits = await self._call(req)
+        return [{**h, "record": _decode_record(h["record"])} for h in hits]
+
+    async def search_hybrid(
+        self,
+        table: str,
+        text: Optional[tuple[str, str]] = None,
+        vector: Optional[tuple[str, Any]] = None,
+        top_k: int = 10,
+        filter: Optional[dict[str, Any]] = None,
+        ef_search: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        req: dict[str, Any] = {"op": "search_hybrid", "table": table, "top_k": top_k}
+        if text is not None:
+            req["text_column"], req["text_query"] = text
+        if vector is not None:
+            req["vector_column"] = vector[0]
+            req["vector"] = _encode_vector_for_json(vector[1])
+        if filter is not None:
+            req["filter"] = {k: _encode_param(v) for k, v in filter.items()}
+        if ef_search is not None:
+            req["ef_search"] = ef_search
+        hits = await self._call(req)
+        return [{**h, "record": _decode_record(h["record"])} for h in hits]
+
+    async def checkpoint(self) -> None:
+        await self._call({"op": "checkpoint"})
+
+    async def compact(self) -> None:
+        await self._call({"op": "compact"})
+
+
+class AsyncSidecarQueryCursor:
+    """Async streaming cursor over ``query_open`` / ``query_next`` / ``query_close``."""
+
+    def __init__(
+        self,
+        client: AsyncSidecarClient,
+        sql: str,
+        params: Any,
+        batch_rows: int,
+    ):
+        self._client = client
+        self._sql = sql
+        self._params = params
+        self._batch_rows = batch_rows
+        self._buffer: list[list[Any]] = []
+        self._index = 0
+        self._done = False
+        self._open = False
+        self.columns: list[str] = []
+
+    async def __aenter__(self) -> "AsyncSidecarQueryCursor":
+        await self._client._lock.acquire()
+        try:
+            req: dict[str, Any] = {"op": "query_open", "sql": self._sql}
+            if self._params is not None:
+                req["params"] = _encode_params(self._params)
+            res = await self._client._call(req, _locked=False)
+            self.columns = list(res.get("columns", []))
+            self._open = True
+            return self
+        except Exception:
+            self._client._lock.release()
+            raise
+
+    async def __aexit__(self, *_exc: Any) -> None:
+        await self.close()
+
+    async def close(self) -> None:
+        if not self._open:
+            return
+        self._open = False
+        try:
+            if not self._done:
+                await self._client._call({"op": "query_close"}, _locked=False)
+        finally:
+            self._done = True
+            self._client._lock.release()
+
+    def __aiter__(self) -> AsyncIterator[list[Any]]:
+        return self
+
+    async def __anext__(self) -> list[Any]:
+        if self._index >= len(self._buffer):
+            if self._done:
+                raise StopAsyncIteration
+            res = await self._client._call(
+                {"op": "query_next", "max_rows": self._batch_rows}, _locked=False
+            )
+            decoded = _decode_result({"columns": self.columns, "rows": res.get("rows", [])})
+            self._buffer = decoded["rows"]
+            self._index = 0
+            if res.get("done"):
+                self._done = True
+            if not self._buffer:
+                raise StopAsyncIteration
+        row = self._buffer[self._index]
+        self._index += 1
+        return row
+
+
+class AsyncSidecarTransaction:
+    """Async transaction over a dedicated connection lock on AsyncSidecarClient."""
+
+    def __init__(self, client: AsyncSidecarClient):
+        self._client = client
+        self._active = False
+
+    async def __aenter__(self) -> "AsyncSidecarTransaction":
+        await self._client._lock.acquire()
+        try:
+            await self._client._call({"op": "begin"}, _locked=False)
+            self._active = True
+            return self
+        except Exception:
+            self._client._lock.release()
+            raise
+
+    async def __aexit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
+        if not self._active:
+            return
+        if exc_type is None:
+            await self.commit()
+        else:
+            await self.rollback()
+
+    async def query(self, sql: str, params: Any = None) -> Any:
+        req: dict[str, Any] = {"op": "query_in_txn", "sql": sql}
+        if params is not None:
+            req["params"] = _encode_params(params)
+        return _decode_result(await self._client._call(req, _locked=False))
+
+    async def insert(self, table: str, record: dict[str, Any]) -> dict[str, Any]:
+        res = await self._client._call(
+            {
+                "op": "txn_insert",
+                "table": table,
+                "record": {k: _encode_param(v) for k, v in record.items()},
+            },
+            _locked=False,
+        )
+        if "record" in res:
+            res["record"] = _decode_record(res["record"])
+        return res
+
+    async def get(self, table: str, id: str) -> Optional[dict[str, Any]]:
+        res = await self._client._call(
+            {"op": "txn_get", "table": table, "id": id}, _locked=False
+        )
+        rec = res.get("record") if isinstance(res, dict) else res
+        return _decode_record(rec) if rec is not None else None
+
+    async def update(self, table: str, id: str, patch: dict[str, Any]) -> None:
+        await self._client._call(
+            {
+                "op": "txn_update",
+                "table": table,
+                "id": id,
+                "patch": {k: _encode_param(v) for k, v in patch.items()},
+            },
+            _locked=False,
+        )
+
+    async def delete(self, table: str, id: str) -> bool:
+        return bool(
+            await self._client._call(
+                {"op": "txn_delete", "table": table, "id": id}, _locked=False
+            )
+        )
+
+    async def commit(self) -> int:
+        if not self._active:
+            raise EliteSQLError(8, "transaction is not active")
+        self._active = False
+        try:
+            res = await self._client._call({"op": "commit"}, _locked=False)
+            return int(res.get("version", 0)) if isinstance(res, dict) else int(res)
+        finally:
+            self._client._lock.release()
+
+    async def rollback(self) -> None:
+        if not self._active:
+            return
+        self._active = False
+        try:
+            await self._client._call({"op": "rollback"}, _locked=False)
+        finally:
+            self._client._lock.release()

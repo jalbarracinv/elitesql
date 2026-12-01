@@ -13,6 +13,9 @@ bindings/python/build/
 bindings/python/dist/
 *.egg-info/
 bindings/python/elitesql/libelitesql.*
+bindings/python/elitesql/_native.*
+bindings/python/elitesql/bin/
+crates/elitesql-py/target/
 
 # Mini-SaaS simulation runs (results are copied to benchmark-results/ when kept)
 examples/saas_simulation/results/

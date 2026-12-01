@@ -247,6 +247,7 @@ impl DerivedRunManifest {
         Ok(manifest)
     }
 
+    #[cfg(test)]
     pub(crate) fn load(
         path: &Path,
         kind: DerivedRunKind,

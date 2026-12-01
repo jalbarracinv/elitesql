@@ -29,13 +29,23 @@ Documentation = "https://github.com/jalbarracinv/elitesql/blob/main/bindings/pyt
 Source = "https://github.com/jalbarracinv/elitesql"
 Issues = "https://github.com/jalbarracinv/elitesql/issues"
 
+[project.scripts]
+elitesql = "elitesql.__main__:main"
+
 [tool.setuptools]
 packages = ["elitesql"]
 include-package-data = true
 
-# The native engine travels inside the package: `build_wheel.sh` copies the
-# `libelitesql` built for the current platform next to `__init__.py` and
-# retags the wheel with that platform. A source checkout without the copy
-# still works: `_candidate_paths` also looks in `target/release`.
+# The native PyO3 extension (`_native.abi3.so`), C ABI fallback (`libelitesql`),
+# and `elitesql` CLI/sidecar binary travel inside the wheel. A source checkout
+# without copies still works via `target/release` discovery.
 [tool.setuptools.package-data]
-elitesql = ["libelitesql.so", "libelitesql.dylib", "elitesql.dll"]
+elitesql = [
+  "libelitesql.so",
+  "libelitesql.dylib",
+  "elitesql.dll",
+  "_native*.so",
+  "_native*.pyd",
+  "bin/elitesql",
+  "bin/elitesql.exe",
+]

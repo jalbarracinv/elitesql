@@ -33,9 +33,11 @@
 
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,11 +53,44 @@ const AUTH_ERROR_CODE: u32 = 20;
 pub(crate) const TXN_EXPIRED_ERROR_CODE: u32 = 21;
 const SIDECAR_TXN_TIMEOUT: Duration = Duration::from_secs(30);
 const SIDECAR_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const ACCEPT_POLL_MS: i32 = 100;
 const MAX_REQUEST_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const MAX_BUFFERED_ROWS: usize = 10_000;
 const DEFAULT_CURSOR_ROWS: usize = 512;
 const MAX_CURSOR_ROWS: usize = 4_096;
+
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
+extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
+
+#[cfg(unix)]
+fn install_shutdown_handlers() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = handle_shutdown_signal as *const () as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        // Deliberately omit SA_RESTART so blocking syscalls wake up on signal.
+        action.sa_flags = 0;
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+    }
+}
+
+#[cfg(not(unix))]
+fn install_shutdown_handlers() {
+    SHUTDOWN_REQUESTED.store(false, Ordering::Release);
+}
+
+fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::Acquire)
+}
 
 struct SidecarCursor<'db> {
     cursor: QueryCursor<'db>,
@@ -137,6 +172,7 @@ fn token_matches(expected: &str, supplied: &str) -> bool {
 trait Stream: Read + Write + Send + Sized + 'static {
     fn duplicate(&self) -> std::io::Result<Self>;
     fn peer(&self) -> String;
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()>;
     fn set_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()>;
     fn set_read_timeout_only(&self, timeout: Option<Duration>) -> std::io::Result<()>;
     fn set_write_timeout_only(&self, timeout: Option<Duration>) -> std::io::Result<()>;
@@ -149,6 +185,9 @@ impl Stream for UnixStream {
     }
     fn peer(&self) -> String {
         "unix".into()
+    }
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        UnixStream::set_nonblocking(self, nonblocking)
     }
     fn set_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         self.set_read_timeout(timeout)?;
@@ -174,6 +213,9 @@ impl Stream for TcpStream {
             .map(|a| a.to_string())
             .unwrap_or_else(|_| "tcp".into())
     }
+    fn set_nonblocking(&self, nonblocking: bool) -> std::io::Result<()> {
+        TcpStream::set_nonblocking(self, nonblocking)
+    }
     fn set_timeouts(&self, timeout: Option<Duration>) -> std::io::Result<()> {
         self.set_read_timeout(timeout)?;
         self.set_write_timeout(timeout)
@@ -189,14 +231,89 @@ impl Stream for TcpStream {
     }
 }
 
+trait Listener {
+    type Conn: Stream;
+    fn poll_accept(&self, timeout_ms: i32) -> std::io::Result<Option<Self::Conn>>;
+}
+
+#[cfg(unix)]
+fn poll_readable(fd: std::os::fd::RawFd, timeout_ms: i32) -> std::io::Result<bool> {
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        return Err(err);
+    }
+    Ok(rc > 0 && (pfd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0)
+}
+
+impl Listener for UnixListener {
+    type Conn = UnixStream;
+    fn poll_accept(&self, timeout_ms: i32) -> std::io::Result<Option<UnixStream>> {
+        #[cfg(unix)]
+        if !poll_readable(self.as_raw_fd(), timeout_ms)? {
+            return Ok(None);
+        }
+        match self.accept() {
+            Ok((stream, _)) => Ok(Some(stream)),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+impl Listener for TcpListener {
+    type Conn = TcpStream;
+    fn poll_accept(&self, timeout_ms: i32) -> std::io::Result<Option<TcpStream>> {
+        #[cfg(unix)]
+        if !poll_readable(self.as_raw_fd(), timeout_ms)? {
+            return Ok(None);
+        }
+        match self.accept() {
+            Ok((stream, _)) => Ok(Some(stream)),
+            Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+}
+
 pub fn serve(db: Db, options: ServeOptions) -> Result<(), String> {
+    install_shutdown_handlers();
     let db = Arc::new(db);
     let live = Arc::new(AtomicUsize::new(0));
-    match (&options.socket_path, &options.tcp) {
-        (Some(path), None) => serve_unix(db, path, &options, live),
-        (None, Some(addr)) => serve_tcp(db, addr, &options, live),
+    let result = match (&options.socket_path, &options.tcp) {
+        (Some(path), None) => serve_unix(Arc::clone(&db), path, &options, Arc::clone(&live)),
+        (None, Some(addr)) => serve_tcp(Arc::clone(&db), addr, &options, Arc::clone(&live)),
         (Some(_), Some(_)) => Err("choose one transport: a socket path or --tcp, not both".into()),
         (None, None) => Err("serve needs a socket path or --tcp <host:port>".into()),
+    };
+    drain_and_close(db, &live);
+    result
+}
+
+fn drain_and_close(db: Arc<Db>, live: &AtomicUsize) {
+    let deadline = Instant::now() + SHUTDOWN_DRAIN_TIMEOUT;
+    while live.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let remaining = live.load(Ordering::Acquire);
+    if remaining > 0 {
+        eprintln!(
+            "elitesql serve: {remaining} connection(s) still active after drain timeout; checkpointing before exit"
+        );
+        let _ = db.checkpoint();
+    } else if let Ok(owned) = Arc::try_unwrap(db) {
+        // Explicit drop flushes WAL and consolidates derived indexes cleanly.
+        drop(owned);
     }
 }
 
@@ -222,8 +339,11 @@ fn serve_unix(
     }
     let listener =
         UnixListener::bind(socket_path).map_err(|e| format!("cannot bind {socket_path}: {e}"))?;
+    let _ = listener.set_nonblocking(true);
     eprintln!("elitesql serve: listening on {socket_path}");
-    accept_loop(listener.incoming(), db, Auth::Trusted, options, live);
+    accept_loop(&listener, db, Auth::Trusted, options, live);
+    drop(listener);
+    let _ = std::fs::remove_file(socket_path);
     Ok(())
 }
 
@@ -244,6 +364,7 @@ fn serve_tcp(
         return Err("the token is empty; refusing to serve TCP without a credential".into());
     }
     let listener = TcpListener::bind(addr).map_err(|e| format!("cannot bind {addr}: {e}"))?;
+    let _ = listener.set_nonblocking(true);
     let local = listener
         .local_addr()
         .map(|a| a.to_string())
@@ -255,13 +376,7 @@ fn serve_tcp(
              Put it behind an SSH tunnel, a VPN or a private network."
         );
     }
-    accept_loop(
-        listener.incoming(),
-        db,
-        Auth::Token(Arc::new(token)),
-        options,
-        live,
-    );
+    accept_loop(&listener, db, Auth::Token(Arc::new(token)), options, live);
     Ok(())
 }
 
@@ -272,17 +387,23 @@ fn is_loopback(listener: &TcpListener) -> bool {
         .unwrap_or(false)
 }
 
-fn accept_loop<S: Stream>(
-    incoming: impl Iterator<Item = std::io::Result<S>>,
+fn accept_loop<L: Listener>(
+    listener: &L,
     db: Arc<Db>,
     auth: Auth,
     options: &ServeOptions,
     live: Arc<AtomicUsize>,
 ) {
     let max = options.max_connections.max(1);
-    for conn in incoming {
-        match conn {
-            Ok(mut stream) => {
+    while !shutdown_requested() {
+        match listener.poll_accept(ACCEPT_POLL_MS) {
+            Ok(None) => continue,
+            Ok(Some(mut stream)) => {
+                // On BSD/macOS an accepted socket may inherit O_NONBLOCK from
+                // the non-blocking listener; switch back to blocking I/O.
+                if stream.set_nonblocking(false).is_err() {
+                    continue;
+                }
                 // Each connection costs a thread, so an unbounded accept loop
                 // would let anyone who can reach the port exhaust the process.
                 if live.load(Ordering::Relaxed) >= max {
@@ -311,12 +432,13 @@ fn accept_loop<S: Stream>(
                 let live = live.clone();
                 std::thread::spawn(move || {
                     handle_connection(db, stream, auth);
-                    live.fetch_sub(1, Ordering::Relaxed);
+                    live.fetch_sub(1, Ordering::Release);
                 });
             }
             Err(e) => eprintln!("accept error: {e}"),
         }
     }
+    eprintln!("elitesql serve: shutdown requested, draining connections");
 }
 
 fn handle_connection<S: Stream>(db: Arc<Db>, stream: S, auth: Auth) {
@@ -359,7 +481,14 @@ fn handle_connection_with_timeouts<S: Stream>(
     let mut read_timeout: Option<Option<Duration>> = Some(None);
     let mut write_timeout: Option<Option<Duration>> = Some(None);
     loop {
-        let wanted = (txn.is_some() || cursor.is_some()).then_some(idle_timeout);
+        if shutdown_requested() && txn.is_none() && cursor.is_none() {
+            return;
+        }
+        let active_timeout = (txn.is_some() || cursor.is_some()).then_some(idle_timeout);
+        let wanted = Some(match active_timeout {
+            Some(limit) => limit.min(SHUTDOWN_POLL_INTERVAL),
+            None => SHUTDOWN_POLL_INTERVAL,
+        });
         if read_timeout != Some(wanted) {
             if reader.get_ref().set_read_timeout_only(wanted).is_err() {
                 return;
@@ -367,12 +496,13 @@ fn handle_connection_with_timeouts<S: Stream>(
             read_timeout = Some(wanted);
         }
         let deadline = auth_deadline.filter(|_| !authenticated);
+        let txn_deadline = active_timeout.map(|limit| Instant::now() + limit);
         if deadline.is_some() {
             // The deadline path sets both options as it reads.
             read_timeout = None;
             write_timeout = None;
         }
-        let (read, line) = match read_request_line(&mut reader, deadline) {
+        let (read, line) = match read_request_line(&mut reader, deadline, txn_deadline) {
             Ok(read) => read,
             Err(_) => return, // timeout/disconnect rolls back `txn` by drop
         };
@@ -544,6 +674,7 @@ fn rows_to_json(rows: &[Vec<Value>]) -> Vec<Vec<J>> {
 fn read_request_line<S: Stream>(
     reader: &mut BufReader<S>,
     deadline: Option<Instant>,
+    txn_deadline: Option<Instant>,
 ) -> std::io::Result<(usize, String)> {
     let mut bytes = Vec::new();
     loop {
@@ -555,9 +686,35 @@ fn read_request_line<S: Stream>(
                     "authentication deadline expired",
                 ));
             }
-            reader.get_ref().set_timeouts(Some(remaining))?;
+            reader
+                .get_ref()
+                .set_timeouts(Some(remaining.min(SHUTDOWN_POLL_INTERVAL)))?;
         }
-        let available = reader.fill_buf()?;
+        let available = match reader.fill_buf() {
+            Ok(available) => available,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if let Some(limit) = txn_deadline {
+                    if Instant::now() >= limit {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "transaction idle timeout expired",
+                        ));
+                    }
+                }
+                if shutdown_requested() && bytes.is_empty() {
+                    return Ok((0, String::new()));
+                }
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
         if available.is_empty() {
             break;
         }

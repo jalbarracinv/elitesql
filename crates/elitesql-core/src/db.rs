@@ -2444,6 +2444,7 @@ struct State {
     /// which happens on DDL and on open, never on a statement.
     schemas: Arc<SchemaMap>,
     committed_version: u64,
+    last_compaction_version: Option<u64>,
     /// Highest reserved integer identity per table. Committed values are
     /// carried in the WAL and checkpoints copy the map into the manifest.
     /// Atomic so a reservation is a `fetch_add` under the shared lock: taking
@@ -4823,6 +4824,7 @@ impl Db {
                     catalog: Catalog::new(),
                     schemas: Arc::default(),
                     committed_version: 0,
+                    last_compaction_version: Some(0),
                     identity_high_water: Arc::default(),
                     index: PrimaryIdx::empty(),
                     table_high_ids: HashMap::new(),
@@ -5300,6 +5302,7 @@ impl Db {
         }
         let mut active_wal_id = manifest.wal_id;
         let mut replay_wal_id = manifest.wal_id;
+        let mut wal_touched: HashMap<String, HashSet<String>> = HashMap::new();
         loop {
             let wal_file = wal_path(&dir, replay_wal_id);
             if !wal_file.exists() {
@@ -5355,6 +5358,10 @@ impl Db {
                         }
                         None => VKind::MemTombstone,
                     };
+                    wal_touched
+                        .entry(ch.table.clone())
+                        .or_default()
+                        .insert(ch.id.clone());
                     primary.push(
                         &ch.table,
                         ch.id,
@@ -5404,6 +5411,14 @@ impl Db {
                     | DdlIntent::DropColumn { .. }
             )
         );
+        let derived_ctx = DerivedCatchUpContext {
+            committed_version,
+            segment_watermark: manifest.committed_version,
+            safe_floor: manifest
+                .last_compaction_version
+                .unwrap_or(manifest.committed_version),
+            wal_touched: &wal_touched,
+        };
         let (secondary, vector, text) = if ddl_rebuilds_indexes {
             (HashMap::new(), HashMap::new(), HashMap::new())
         } else {
@@ -5414,7 +5429,7 @@ impl Db {
                     &catalog,
                     &primary,
                     &readers,
-                    committed_version,
+                    &derived_ctx,
                     ro,
                     &opts.memory,
                 )?,
@@ -5434,7 +5449,7 @@ impl Db {
                     &catalog,
                     &primary,
                     &readers,
-                    committed_version,
+                    &derived_ctx,
                     ro,
                     &opts.memory,
                 )?,
@@ -5518,6 +5533,7 @@ impl Db {
                     ),
                     catalog,
                     committed_version,
+                    last_compaction_version: manifest.last_compaction_version,
                     identity_high_water: Arc::new(
                         identity_high_water
                             .into_iter()
@@ -8074,9 +8090,9 @@ impl Db {
             id: next_segment_id,
             len: segment_bytes,
         });
-        let identity_high_water = {
+        let (identity_high_water, last_compaction_version) = {
             let st = self.shared.state.read().unwrap();
-            identity_manifest(&st)
+            (identity_manifest(&st), st.last_compaction_version)
         };
         let manifest_outcome = match (Manifest {
             format_version: FORMAT_VERSION,
@@ -8086,6 +8102,7 @@ impl Db {
             required_wal_id: cs.wal().id,
             identity_high_water,
             catalog: Some(self.shared.state.read().unwrap().catalog.clone()),
+            last_compaction_version,
         })
         .publish(&self.shared.dir)
         {
@@ -8142,6 +8159,7 @@ impl Db {
                     required_wal_id: cs.wal().id,
                     identity_high_water: identity_manifest(&self.shared.state.read().unwrap()),
                     catalog: Some(self.shared.state.read().unwrap().catalog.clone()),
+                    last_compaction_version,
                 },
             )?;
         }
@@ -9949,6 +9967,7 @@ impl Db {
             required_wal_id: cs.wal().id,
             identity_high_water: identity_high_water.clone(),
             catalog: Some(new_catalog.clone()),
+            last_compaction_version: Some(committed_version),
         }
         .publish(&shared.dir)?;
 
@@ -9958,6 +9977,7 @@ impl Db {
         // propagating any disposable-index error.
         {
             let mut st = shared.state.write().unwrap();
+            st.last_compaction_version = Some(committed_version);
             st.set_catalog(new_catalog, &shared.published_schemas);
             // Identities are reserved under the state lock, not the commit
             // mutex, so statements kept reserving while this rewrite ran.
@@ -10043,6 +10063,7 @@ impl Db {
                     required_wal_id: cs.wal().id,
                     identity_high_water: identity_manifest(&shared.state.read().unwrap()),
                     catalog: Some(shared.state.read().unwrap().catalog.clone()),
+                    last_compaction_version: Some(committed_version),
                 },
             )?;
         }
@@ -11886,14 +11907,27 @@ fn sidx_run_filename(dir: &Path, table: &str, index_id: &str, level: u8) -> Stri
     format!("{stem}-L{level}-{}.sidx.run", Ulid::new())
 }
 
-fn load_secondary_runs(dir: &Path, table: &str, index_id: &str, generation: u64) -> Result<SecIdx> {
-    let manifest = DerivedRunManifest::load(
+struct DerivedCatchUpContext<'a> {
+    committed_version: u64,
+    segment_watermark: u64,
+    safe_floor: u64,
+    wal_touched: &'a HashMap<String, HashSet<String>>,
+}
+
+fn load_secondary_runs_at_most(
+    dir: &Path,
+    table: &str,
+    index_id: &str,
+    committed_version: u64,
+) -> Result<(SecIdx, u64)> {
+    let manifest = DerivedRunManifest::load_at_most(
         &sidx_manifest_path(dir, table, index_id),
         DerivedRunKind::Secondary,
         table,
         index_id,
-        generation,
+        committed_version,
     )?;
+    let generation = manifest.generation;
     let mut seen = HashSet::new();
     let mut runs = Vec::with_capacity(manifest.runs.len());
     for meta in manifest.runs {
@@ -11922,7 +11956,103 @@ fn load_secondary_runs(dir: &Path, table: &str, index_id: &str, generation: u64)
             index: Arc::new(index),
         });
     }
-    SecIdx::paged_runs(generation, runs)
+    Ok((SecIdx::paged_runs(generation, runs)?, generation))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn catch_up_secondary_index(
+    blobs: &Path,
+    sec: &mut SecIdx,
+    index_gen: u64,
+    table: &TableSchema,
+    def: &IndexDef,
+    primary: &PrimaryIdx,
+    readers: &SegmentReaders,
+    ctx: &DerivedCatchUpContext<'_>,
+    budget: usize,
+) -> Result<bool> {
+    if index_gen == ctx.committed_version {
+        return Ok(true);
+    }
+    if index_gen < table.epoch || index_gen < ctx.safe_floor || index_gen > ctx.committed_version {
+        return Ok(false);
+    }
+    let wanted = def.columns().iter().map(String::as_str).collect::<Vec<_>>();
+    let projection = RowProjection::new(Some(table), Some(&wanted));
+    let mut apply_pair = |id: &str,
+                          old_entry: Option<&VersionEntry>,
+                          new_entry: Option<&VersionEntry>|
+     -> Result<bool> {
+        let old_key = match old_entry {
+            Some(entry) if !entry.is_tombstone() => Some(secondary_tuple_key(
+                &read_record_kind_keep(blobs, readers, &entry.kind, &projection)?,
+                def.columns(),
+            )),
+            _ => None,
+        };
+        let new_key = match new_entry {
+            Some(entry) if !entry.is_tombstone() => Some(secondary_tuple_key(
+                &read_record_kind_keep(blobs, readers, &entry.kind, &projection)?,
+                def.columns(),
+            )),
+            _ => None,
+        };
+        if old_key != new_key {
+            if let Some(old) = old_key {
+                sec.remove(&old, id);
+            }
+            if let Some(new) = new_key {
+                sec.add(new, id);
+            }
+        }
+        Ok(sec.delta_memory_bytes() <= budget)
+    };
+
+    if index_gen >= ctx.segment_watermark {
+        let Some(ids) = ctx.wal_touched.get(&table.name) else {
+            return Ok(true);
+        };
+        let mut key_buf = Vec::new();
+        let mut view = primary.table_view(&table.name, &mut key_buf);
+        for id in ids {
+            let new_entry = view
+                .newest(id, ctx.committed_version)?
+                .filter(|entry| entry.version > table.epoch);
+            if new_entry
+                .as_ref()
+                .is_none_or(|entry| entry.version <= index_gen)
+            {
+                continue;
+            }
+            let old_entry = view
+                .newest(id, index_gen)?
+                .filter(|entry| entry.version > table.epoch);
+            if !apply_pair(id, old_entry.as_ref(), new_entry.as_ref())? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+
+    let mut within_budget = true;
+    primary.visit_table(&table.name, None, |id, versions| {
+        let Some(new_entry) = versions.last().filter(|entry| entry.version > table.epoch) else {
+            return Ok(true);
+        };
+        if new_entry.version <= index_gen {
+            return Ok(true);
+        }
+        let old_entry = versions
+            .iter()
+            .rev()
+            .find(|entry| entry.version <= index_gen && entry.version > table.epoch);
+        if !apply_pair(id, old_entry, Some(new_entry))? {
+            within_budget = false;
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    Ok(within_budget)
 }
 
 fn publish_secondary_manifest(
@@ -11943,9 +12073,9 @@ fn publish_secondary_manifest(
     .publish(&sidx_manifest_path(dir, table, index_id))
 }
 
-/// Load immutable secondary runs only when they describe exactly the
-/// canonical version being opened. A stale or damaged run is disposable and
-/// is rebuilt from canonical records instead of being patched speculatively.
+/// Load immutable secondary runs and catch up incrementally when their
+/// generation is at or above the last compaction watermark. A missing,
+/// damaged, or overly stale run set is rebuilt from canonical records.
 #[allow(clippy::too_many_arguments)]
 fn load_or_build_secondary_indexes(
     dir: &Path,
@@ -11953,69 +12083,77 @@ fn load_or_build_secondary_indexes(
     catalog: &Catalog,
     index: &PrimaryIdx,
     readers: &SegmentReaders,
-    committed_version: u64,
+    ctx: &DerivedCatchUpContext<'_>,
     read_only: bool,
     memory: &MemoryOptions,
 ) -> Result<HashMap<(String, String), SecIdx>> {
+    let committed_version = ctx.committed_version;
+    let catch_up_budget = (memory.index_delta_pool_bytes / 4).max(1);
     let mut out = HashMap::new();
     for table in &catalog.tables {
         for def in &table.indexes {
             let key = secondary_index_key(&table.name, def);
-            match load_secondary_runs(dir, &table.name, &key.1, committed_version) {
-                Ok(index) => {
-                    out.insert(key, index);
-                }
-                _ if read_only => {
-                    // Correctness is preserved by the primary-index scan
-                    // fallback. A read-only open never repairs derived data.
-                }
-                _ => {
-                    let path = sidx_path(dir, &table.name, &key.1);
-                    let tmp = path.with_extension("sidx.tmp");
-                    let temp_dir = memory
-                        .spill_directory
-                        .clone()
-                        .unwrap_or_else(|| dir.join(INDEXES_DIR).join("tmp"));
-                    write_secondary_from_canonical(
-                        &tmp,
-                        &temp_dir,
-                        committed_version,
-                        memory.maintenance_pool_bytes,
-                        blobs,
-                        table,
-                        def,
-                        index,
-                        readers,
-                    )?;
-                    fs::rename(&tmp, &path)?;
-                    fsync_dir(&dir.join(INDEXES_DIR))?;
-                    let meta = DerivedRunMeta {
-                        file: path
-                            .file_name()
-                            .and_then(|name| name.to_str())
-                            .expect("secondary path has utf8 filename")
-                            .to_owned(),
-                        level: DERIVED_BASE_LEVEL,
-                        bytes: fs::metadata(&path)?.len(),
-                        generation: committed_version,
-                    };
-                    let index = SecIdx::paged_runs(
-                        committed_version,
-                        vec![SecRun {
-                            meta,
-                            index: Arc::new(PagedIndex::open(&path)?),
-                        }],
-                    )?;
-                    publish_secondary_manifest(
-                        dir,
-                        &table.name,
-                        &key.1,
-                        committed_version,
-                        &index,
-                    )?;
-                    out.insert(key, index);
+            if let Ok((mut sec, index_gen)) =
+                load_secondary_runs_at_most(dir, &table.name, &key.1, committed_version)
+            {
+                if catch_up_secondary_index(
+                    blobs,
+                    &mut sec,
+                    index_gen,
+                    table,
+                    def,
+                    index,
+                    readers,
+                    ctx,
+                    catch_up_budget,
+                )? {
+                    out.insert(key, sec);
+                    continue;
                 }
             }
+            if read_only {
+                // Correctness is preserved by the primary-index scan
+                // fallback. A read-only open never repairs derived data.
+                continue;
+            }
+            let path = sidx_path(dir, &table.name, &key.1);
+            let tmp = path.with_extension("sidx.tmp");
+            let temp_dir = memory
+                .spill_directory
+                .clone()
+                .unwrap_or_else(|| dir.join(INDEXES_DIR).join("tmp"));
+            write_secondary_from_canonical(
+                &tmp,
+                &temp_dir,
+                committed_version,
+                memory.maintenance_pool_bytes,
+                blobs,
+                table,
+                def,
+                index,
+                readers,
+            )?;
+            fs::rename(&tmp, &path)?;
+            fsync_dir(&dir.join(INDEXES_DIR))?;
+            let meta = DerivedRunMeta {
+                file: path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .expect("secondary path has utf8 filename")
+                    .to_owned(),
+                level: DERIVED_BASE_LEVEL,
+                bytes: fs::metadata(&path)?.len(),
+                generation: committed_version,
+            };
+            let sec = SecIdx::paged_runs(
+                committed_version,
+                vec![SecRun {
+                    meta,
+                    index: Arc::new(PagedIndex::open(&path)?),
+                }],
+            )?;
+            publish_secondary_manifest(dir, &table.name, &key.1, committed_version, &sec)?;
+            out.insert(key, sec);
         }
     }
     Ok(out)
@@ -12956,14 +13094,20 @@ fn tidx_run_filename(dir: &Path, table: &str, column: &str, level: u8) -> String
     format!("{stem}-L{level}-{}.tidx.run", Ulid::new())
 }
 
-fn load_text_runs(dir: &Path, table: &str, column: &str, generation: u64) -> Result<TextIdx> {
-    let manifest = DerivedRunManifest::load(
+fn load_text_runs_at_most(
+    dir: &Path,
+    table: &str,
+    column: &str,
+    committed_version: u64,
+) -> Result<(TextIdx, u64)> {
+    let manifest = DerivedRunManifest::load_at_most(
         &tidx_manifest_path(dir, table, column),
         DerivedRunKind::Text,
         table,
         column,
-        generation,
+        committed_version,
     )?;
+    let generation = manifest.generation;
     let mut seen = HashSet::new();
     let mut runs = Vec::with_capacity(manifest.runs.len());
     for meta in manifest.runs {
@@ -12992,7 +13136,110 @@ fn load_text_runs(dir: &Path, table: &str, column: &str, generation: u64) -> Res
             index: Arc::new(index),
         });
     }
-    TextIdx::paged_runs(generation, runs, manifest.aux[0], manifest.aux[1])
+    Ok((
+        TextIdx::paged_runs(generation, runs, manifest.aux[0], manifest.aux[1])?,
+        generation,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn catch_up_text_index(
+    blobs: &Path,
+    text: &mut TextIdx,
+    index_gen: u64,
+    table: &TableSchema,
+    column: &str,
+    primary: &PrimaryIdx,
+    readers: &SegmentReaders,
+    ctx: &DerivedCatchUpContext<'_>,
+    budget: usize,
+) -> Result<bool> {
+    if index_gen == ctx.committed_version {
+        return Ok(true);
+    }
+    if index_gen < table.epoch || index_gen < ctx.safe_floor || index_gen > ctx.committed_version {
+        return Ok(false);
+    }
+    let wanted = [column];
+    let projection = RowProjection::new(Some(table), Some(&wanted));
+    let mut apply_pair = |id: &str,
+                          old_entry: Option<&VersionEntry>,
+                          new_entry: Option<&VersionEntry>|
+     -> Result<bool> {
+        let old_text = match old_entry {
+            Some(entry) if !entry.is_tombstone() => {
+                match read_record_kind_keep(blobs, readers, &entry.kind, &projection)?.get(column) {
+                    Some(Value::Text(s)) => Some(s.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        let new_text = match new_entry {
+            Some(entry) if !entry.is_tombstone() => {
+                match read_record_kind_keep(blobs, readers, &entry.kind, &projection)?.get(column) {
+                    Some(Value::Text(s)) => Some(s.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if old_text != new_text {
+            if let Some(old) = old_text {
+                text.remove(id, &old);
+            }
+            if let Some(new) = new_text {
+                text.add(id, &new);
+            }
+        }
+        Ok(text.delta_memory_bytes() <= budget)
+    };
+
+    if index_gen >= ctx.segment_watermark {
+        let Some(ids) = ctx.wal_touched.get(&table.name) else {
+            return Ok(true);
+        };
+        let mut key_buf = Vec::new();
+        let mut view = primary.table_view(&table.name, &mut key_buf);
+        for id in ids {
+            let new_entry = view
+                .newest(id, ctx.committed_version)?
+                .filter(|entry| entry.version > table.epoch);
+            if new_entry
+                .as_ref()
+                .is_none_or(|entry| entry.version <= index_gen)
+            {
+                continue;
+            }
+            let old_entry = view
+                .newest(id, index_gen)?
+                .filter(|entry| entry.version > table.epoch);
+            if !apply_pair(id, old_entry.as_ref(), new_entry.as_ref())? {
+                return Ok(false);
+            }
+        }
+        return Ok(true);
+    }
+
+    let mut within_budget = true;
+    primary.visit_table(&table.name, None, |id, versions| {
+        let Some(new_entry) = versions.last().filter(|entry| entry.version > table.epoch) else {
+            return Ok(true);
+        };
+        if new_entry.version <= index_gen {
+            return Ok(true);
+        }
+        let old_entry = versions
+            .iter()
+            .rev()
+            .find(|entry| entry.version <= index_gen && entry.version > table.epoch);
+        if !apply_pair(id, old_entry, Some(new_entry))? {
+            within_budget = false;
+            return Ok(false);
+        }
+        Ok(true)
+    })?;
+    Ok(within_budget)
 }
 
 fn publish_text_manifest(
@@ -13021,17 +13268,33 @@ fn load_or_build_text_indexes(
     catalog: &Catalog,
     index: &PrimaryIdx,
     readers: &SegmentReaders,
-    committed_version: u64,
+    ctx: &DerivedCatchUpContext<'_>,
     read_only: bool,
     memory: &MemoryOptions,
 ) -> Result<HashMap<(String, String), TextIdx>> {
+    let committed_version = ctx.committed_version;
+    let catch_up_budget = (memory.index_delta_pool_bytes / 4).max(1);
     let mut out = HashMap::new();
     for table in &catalog.tables {
         for def in &table.text_indexes {
             let key = (table.name.clone(), def.column.clone());
-            if let Ok(index) = load_text_runs(dir, &table.name, &def.column, committed_version) {
-                out.insert(key, index);
-                continue;
+            if let Ok((mut text, index_gen)) =
+                load_text_runs_at_most(dir, &table.name, &def.column, committed_version)
+            {
+                if catch_up_text_index(
+                    blobs,
+                    &mut text,
+                    index_gen,
+                    table,
+                    &def.column,
+                    index,
+                    readers,
+                    ctx,
+                    catch_up_budget,
+                )? {
+                    out.insert(key, text);
+                    continue;
+                }
             }
             if read_only {
                 out.insert(

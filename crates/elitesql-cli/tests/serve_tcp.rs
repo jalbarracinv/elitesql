@@ -380,3 +380,100 @@ fn tcp_and_unix_answer_identically() {
     let plan = &over_tcp[9]["result"]["rows"][0][0];
     assert_eq!(plan, "INDEX LOOKUP users.email = 'ana@x.com'", "{plan}");
 }
+
+#[cfg(unix)]
+#[test]
+fn sigterm_shuts_down_cleanly_and_consolidates_derived_indexes() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("graceful.esql");
+    let socket = dir.path().join("s.sock");
+    let mut server = start_unix(&socket, &db);
+
+    let stream = std::os::unix::net::UnixStream::connect(&socket).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut writer = stream;
+
+    let mut send = |req: serde_json::Value| -> serde_json::Value {
+        writeln!(writer, "{req}").unwrap();
+        writer.flush().unwrap();
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    };
+
+    assert_eq!(
+        send(serde_json::json!({
+            "op": "query",
+            "sql": "CREATE TABLE docs (id int AUTO_INCREMENT PRIMARY KEY, tag text NOT NULL, body text NOT NULL)"
+        }))["ok"],
+        true
+    );
+    assert_eq!(
+        send(serde_json::json!({
+            "op": "query",
+            "sql": "CREATE INDEX ON docs (tag)"
+        }))["ok"],
+        true
+    );
+    assert_eq!(
+        send(serde_json::json!({
+            "op": "create_text_index",
+            "table": "docs",
+            "column": "body"
+        }))["ok"],
+        true
+    );
+    for i in 0..50 {
+        let resp = send(serde_json::json!({
+            "op": "query",
+            "sql": "INSERT INTO docs (tag, body) VALUES (?, ?)",
+            "params": [format!("t{}", i % 5), format!("hello world document {i}")]
+        }));
+        assert_eq!(resp["ok"], true, "{resp}");
+    }
+
+    // Keep the idle client connected while sending SIGTERM to verify the
+    // server drains idle sockets, unlinks the Unix socket, and flushes cleanly.
+    let pid = server.child.id() as libc::pid_t;
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "sidecar did not exit cleanly after SIGTERM"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    assert!(status.success(), "expected clean exit 0, got {status}");
+    assert!(
+        !socket.exists(),
+        "expected Unix socket to be removed on clean shutdown"
+    );
+
+    // Offline integrity check must pass with exit code 0 and zero warnings
+    // (no stale derived indexes left to rebuild).
+    let check = Command::new(binary())
+        .arg("check")
+        .arg(&db)
+        .output()
+        .expect("run elitesql check");
+    assert!(
+        check.status.success(),
+        "elitesql check failed after SIGTERM: status={} stdout={} stderr={}",
+        check.status,
+        String::from_utf8_lossy(&check.stdout),
+        String::from_utf8_lossy(&check.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        !stdout.contains("warning"),
+        "expected zero warnings after graceful SIGTERM, got: {stdout}"
+    );
+}

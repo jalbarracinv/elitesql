@@ -150,6 +150,7 @@ pub(super) fn publish_catalog_generation_locked(
         required_wal_id: current.required_wal_id,
         identity_high_water: identities,
         catalog: Some(next.clone()),
+        last_compaction_version: current.last_compaction_version,
     }
     .publish(&shared.dir)?;
     state.set_catalog(next, &shared.published_schemas);
@@ -594,6 +595,7 @@ pub(super) fn flush_frozen_checkpoint_inner(
     let primary_publish_error = PrimaryRunManifest::new(generation, new_primary_runs)
         .publish(&indexes_dir)
         .err();
+    let last_compaction_version = shared.state.read().unwrap().last_compaction_version;
     let published_manifest = Manifest {
         format_version: FORMAT_VERSION,
         committed_version: job.version,
@@ -602,6 +604,7 @@ pub(super) fn flush_frozen_checkpoint_inner(
         required_wal_id: active_wal_id,
         identity_high_water: job.identity_high_water.clone(),
         catalog: Some(job.catalog.clone()),
+        last_compaction_version,
     };
     #[cfg(test)]
     if shared
@@ -679,6 +682,7 @@ pub(super) fn flush_frozen_checkpoint_inner(
                 required_wal_id: active_wal_id,
                 identity_high_water: job.identity_high_water.clone(),
                 catalog: Some(job.catalog.clone()),
+                last_compaction_version,
             },
         )?;
     }
@@ -954,6 +958,7 @@ pub(super) fn checkpoint_locked(shared: &Arc<Shared>, cs: &mut CommitState) -> R
     File::create(wal_path(&shared.dir, new_wal_id))?.sync_all()?;
     fsync_dir(&shared.dir.join(WAL_DIR))?;
     let next_wal = WalWriter::open(&shared.dir, new_wal_id)?;
+    let last_compaction_version = shared.state.read().unwrap().last_compaction_version;
     let manifest_outcome = Manifest {
         format_version: FORMAT_VERSION,
         committed_version,
@@ -962,6 +967,7 @@ pub(super) fn checkpoint_locked(shared: &Arc<Shared>, cs: &mut CommitState) -> R
         required_wal_id: new_wal_id,
         identity_high_water,
         catalog: Some(catalog.clone()),
+        last_compaction_version,
     }
     .publish(&shared.dir)?;
 
@@ -1034,6 +1040,7 @@ pub(super) fn checkpoint_locked(shared: &Arc<Shared>, cs: &mut CommitState) -> R
                 required_wal_id: new_wal_id,
                 identity_high_water: identity_manifest(&shared.state.read().unwrap()),
                 catalog: Some(shared.state.read().unwrap().catalog.clone()),
+                last_compaction_version,
             },
         )?;
     }

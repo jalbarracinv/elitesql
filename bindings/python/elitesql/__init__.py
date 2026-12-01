@@ -32,9 +32,22 @@ from typing import Any, Iterable, Optional
 
 __all__ = [
     "EliteSQL", "SidecarClient", "Snapshot", "Transaction", "SidecarTransaction", "Cursor",
+    "AsyncEliteSQL", "AsyncTransaction", "AsyncSidecarClient",
+    "AsyncSidecarTransaction", "AsyncSidecarQueryCursor",
     "EliteSQLError",
     "check", "repair",
 ]
+
+try:
+    from . import _native as _NATIVE  # type: ignore[attr-defined]
+except ImportError:
+    _NATIVE = None
+
+
+def _rethrow_native(exc: RuntimeError) -> None:
+    if len(exc.args) == 2 and isinstance(exc.args[0], int) and isinstance(exc.args[1], str):
+        raise EliteSQLError(exc.args[0], exc.args[1]) from None
+    raise exc
 
 
 class EliteSQLError(Exception):
@@ -367,11 +380,34 @@ def _encode_params(params: Any) -> list[Any] | dict[str, Any]:
 
 
 class EliteSQL:
-    """Embedded EliteSQL over the C ABI. Thread-safe; use as a context manager."""
+    """Embedded EliteSQL (native PyO3 extension when available, else C ABI via ctypes).
+    Thread-safe; use as a context manager."""
 
     def __init__(self, path: str | os.PathLike, durability: Optional[str] = None,
                  read_only: bool = False, lib_path: Optional[str] = None,
                  memory: Optional[dict[str, Any]] = None, full_fsync: bool = False):
+        self._native = None
+        self._lib = None
+        self._handle: Optional[ctypes.c_void_p] = None
+        self._lifecycle = threading.Condition()
+        self._active_calls = 0
+        self._closing = False
+        if (
+            _NATIVE is not None
+            and lib_path is None
+            and os.environ.get("ELITESQL_USE_CTYPES") != "1"
+        ):
+            try:
+                self._native = _NATIVE.NativeDb(
+                    os.fspath(path),
+                    durability=durability,
+                    read_only=read_only,
+                    full_fsync=full_fsync,
+                    memory=memory,
+                )
+            except RuntimeError as exc:
+                _rethrow_native(exc)
+            return
         self._lib = _load_lib(lib_path)
         handle = ctypes.c_void_p()
         opts: dict[str, Any] = {}
@@ -389,13 +425,15 @@ class EliteSQL:
             str(path).encode(), options.encode() if options else None, ctypes.byref(handle)
         )
         _raise_if(self._lib, status)
-        self._handle: Optional[ctypes.c_void_p] = handle
-        self._lifecycle = threading.Condition()
-        self._active_calls = 0
-        self._closing = False
+        self._handle = handle
 
     # -- lifecycle
     def close(self) -> None:
+        native = getattr(self, "_native", None)
+        if native is not None:
+            self._native = None
+            native.close()
+            return
         with self._lifecycle:
             if self._handle is None:
                 return
@@ -455,6 +493,12 @@ class EliteSQL:
         ``params`` is a sequence for ``?``/``%s`` placeholders or a mapping
         for ``%(name)s`` placeholders. Values are bound, never interpolated.
         """
+        native = self._native
+        if native is not None:
+            try:
+                return native.query(sql, params)
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         out = ctypes.c_void_p()
         lib = self._lib
         handle = self._acquire()
@@ -474,10 +518,19 @@ class EliteSQL:
     def cursor(self) -> "Cursor":
         return Cursor(self)
 
-    def search_vector(self, table: str, column: str, vector: list[float], top_k: int = 10,
+    def search_vector(self, table: str, column: str, vector: Any, top_k: int = 10,
                       ef_search: Optional[int] = None, filter: Optional[dict] = None) -> list[dict]:
+        native = self._native
+        if native is not None:
+            try:
+                return native.search_vector(
+                    table, column, vector, top_k=top_k, filter=filter, ef_search=ef_search
+                )
+            except RuntimeError as exc:
+                _rethrow_native(exc)
+        vec_list = vector.tolist() if hasattr(vector, "tolist") else list(vector)
         params: dict[str, Any] = {
-            "table": table, "column": column, "vector": vector, "top_k": top_k,
+            "table": table, "column": column, "vector": vec_list, "top_k": top_k,
         }
         if ef_search is not None:
             params["ef_search"] = ef_search
@@ -498,6 +551,16 @@ class EliteSQL:
                             mode: str = "sync", m: Optional[int] = None,
                             ef_construction: Optional[int] = None,
                             quantized: bool = False) -> None:
+        native = self._native
+        if native is not None:
+            try:
+                native.create_vector_index(
+                    table, column, metric=metric, mode=mode, m=m,
+                    ef_construction=ef_construction, quantized=quantized
+                )
+                return
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         params: dict[str, Any] = {"table": table, "column": column, "metric": metric, "mode": mode}
         if m is not None:
             params["m"] = m
@@ -510,6 +573,13 @@ class EliteSQL:
         _raise_if(self._lib, status)
 
     def create_text_index(self, table: str, column: str) -> None:
+        native = self._native
+        if native is not None:
+            try:
+                native.create_text_index(table, column)
+                return
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         params = json.dumps({"table": table, "column": column}).encode()
         with self._lease() as handle:
             status = self._lib.elitesql_create_text_index(handle, params)
@@ -524,6 +594,14 @@ class EliteSQL:
         scores alone. A hit otherwise carries the whole row, indexed text
         included, which is most of what a search costs per result.
         """
+        native = self._native
+        if native is not None:
+            try:
+                return native.search_text(
+                    table, column, query, top_k=top_k, filter=filter, columns=columns
+                )
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         params: dict[str, Any] = {
             "table": table, "column": column, "query": query, "top_k": top_k,
         }
@@ -543,18 +621,28 @@ class EliteSQL:
         return hits
 
     def search_hybrid(self, table: str, text: Optional[tuple[str, str]] = None,
-                      vector: Optional[tuple[str, list[float]]] = None, top_k: int = 10,
+                      vector: Optional[tuple[str, Any]] = None, top_k: int = 10,
                       ef_search: Optional[int] = None,
                       filter: Optional[dict] = None) -> list[dict]:
         """RRF fusion of BM25 text and ANN vector rankings.
 
         text=(column, query); vector=(column, embedding). One or both.
         """
+        native = self._native
+        if native is not None:
+            try:
+                return native.search_hybrid(
+                    table, text=text, vector=vector, top_k=top_k,
+                    filter=filter, ef_search=ef_search
+                )
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         params: dict[str, Any] = {"table": table, "top_k": top_k}
         if text is not None:
             params["text"] = {"column": text[0], "query": text[1]}
         if vector is not None:
-            params["vector"] = {"column": vector[0], "vector": vector[1]}
+            vec_list = vector[1].tolist() if hasattr(vector[1], "tolist") else list(vector[1])
+            params["vector"] = {"column": vector[0], "vector": vec_list}
         if ef_search is not None:
             params["ef_search"] = ef_search
         if filter is not None:
@@ -572,6 +660,12 @@ class EliteSQL:
 
     def snapshot(self) -> "Snapshot":
         """A stable read position; use as a context manager."""
+        native = self._native
+        if native is not None:
+            try:
+                return Snapshot(self, None, _native=native.snapshot())
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         handle = ctypes.c_void_p()
         with self._lease() as db_handle:
             status = self._lib.elitesql_snapshot_open(db_handle, ctypes.byref(handle))
@@ -585,6 +679,12 @@ class EliteSQL:
         callers may then rerun the complete unit of work if its external side
         effects are safe to repeat.
         """
+        native = self._native
+        if native is not None:
+            try:
+                return Transaction(self, None, _native=native.transaction())
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         handle = ctypes.c_void_p()
         with self._lease() as db_handle:
             status = self._lib.elitesql_txn_begin(db_handle, ctypes.byref(handle))
@@ -614,17 +714,34 @@ class EliteSQL:
                 raise
 
     def checkpoint(self) -> None:
+        native = self._native
+        if native is not None:
+            try:
+                native.checkpoint()
+                return
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         with self._lease() as handle:
             status = self._lib.elitesql_checkpoint(handle)
         _raise_if(self._lib, status)
 
     def compact(self) -> None:
+        native = self._native
+        if native is not None:
+            try:
+                native.compact()
+                return
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         with self._lease() as handle:
             status = self._lib.elitesql_compact(handle)
         _raise_if(self._lib, status)
 
     @property
     def version(self) -> str:
+        native = self._native
+        if native is not None:
+            return native.version()
         return self._lib.elitesql_version().decode()
 
 
@@ -633,9 +750,10 @@ class Snapshot:
     while other writers keep committing. Close (or use `with`) to let
     compaction reclaim old versions."""
 
-    def __init__(self, db: "EliteSQL", handle: ctypes.c_void_p):
+    def __init__(self, db: "EliteSQL", handle: Optional[ctypes.c_void_p], _native: Any = None):
         self._db = db
         self._handle: Optional[ctypes.c_void_p] = handle
+        self._native = _native
         self._lock = threading.RLock()
 
     def _h(self) -> ctypes.c_void_p:
@@ -644,6 +762,11 @@ class Snapshot:
         return self._handle
 
     def get(self, table: str, id: str) -> Optional[dict]:
+        if self._native is not None:
+            try:
+                return self._native.get(table, id)
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         with self._lock, self._db._lease() as db_handle:
             out = ctypes.c_void_p()
             status = self._db._lib.elitesql_snapshot_get(
@@ -654,6 +777,11 @@ class Snapshot:
         return _decode_record(record) if record is not None else None
 
     def scan(self, table: str) -> list[dict]:
+        if self._native is not None:
+            try:
+                return self._native.scan(table)
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         with self._lock, self._db._lease() as db_handle:
             out = ctypes.c_void_p()
             status = self._db._lib.elitesql_snapshot_scan(
@@ -664,6 +792,10 @@ class Snapshot:
         return [_decode_record(r) for r in rows]
 
     def close(self) -> None:
+        if self._native is not None:
+            self._native.close()
+            self._native = None
+            return
         with self._lock:
             if self._handle is not None:
                 handle, self._handle = self._handle, None
@@ -685,9 +817,10 @@ class Snapshot:
 class Transaction:
     """Structured transaction over the native ``Txn`` engine API."""
 
-    def __init__(self, db: "EliteSQL", handle: ctypes.c_void_p):
+    def __init__(self, db: "EliteSQL", handle: Optional[ctypes.c_void_p], _native: Any = None):
         self._db = db
         self._handle: Optional[ctypes.c_void_p] = handle
+        self._native = _native
         self._lock = threading.RLock()
         self.committed_version: Optional[int] = None
 
@@ -704,6 +837,11 @@ class Transaction:
         return _encode_json(encoded).encode()
 
     def insert(self, table: str, record: dict[str, Any]) -> dict[str, Any]:
+        if self._native is not None:
+            try:
+                return self._native.insert(table, record)
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         with self._lock:
             out = ctypes.c_void_p()
             status = self._db._lib.elitesql_txn_insert(
@@ -715,6 +853,11 @@ class Transaction:
         return result
 
     def query(self, sql: str, params: Any = None) -> Any:
+        if self._native is not None:
+            try:
+                return self._native.query(sql, params)
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         with self._lock:
             encoded = None if params is None else _encode_params(params)
             out = ctypes.c_void_p()
@@ -731,6 +874,11 @@ class Transaction:
         return self.cursor().execute(sql, params)
 
     def get(self, table: str, id: str) -> Optional[dict[str, Any]]:
+        if self._native is not None:
+            try:
+                return self._native.get(table, id)
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         with self._lock:
             out = ctypes.c_void_p()
             status = self._db._lib.elitesql_txn_get(
@@ -741,6 +889,12 @@ class Transaction:
         return _decode_record(record) if record is not None else None
 
     def update(self, table: str, id: str, patch: dict[str, Any]) -> None:
+        if self._native is not None:
+            try:
+                self._native.update(table, id, patch)
+                return
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         with self._lock:
             status = self._db._lib.elitesql_txn_update(
                 self._h(), table.encode(), id.encode(), self._record(patch)
@@ -748,6 +902,11 @@ class Transaction:
         _raise_if(self._db._lib, status)
 
     def delete(self, table: str, id: str) -> bool:
+        if self._native is not None:
+            try:
+                return bool(self._native.delete(table, id))
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         with self._lock:
             deleted = ctypes.c_bool()
             status = self._db._lib.elitesql_txn_delete(
@@ -757,6 +916,12 @@ class Transaction:
         return bool(deleted.value)
 
     def commit(self) -> int:
+        if self._native is not None:
+            try:
+                self.committed_version = int(self._native.commit())
+                return self.committed_version
+            except RuntimeError as exc:
+                _rethrow_native(exc)
         with self._lock:
             version = ctypes.c_uint64()
             status = self._db._lib.elitesql_txn_commit(self._h(), ctypes.byref(version))
@@ -768,12 +933,19 @@ class Transaction:
             return self.committed_version
 
     def rollback(self) -> None:
+        if self._native is not None:
+            self._native.rollback()
+            return
         with self._lock:
             if self._handle is not None:
                 _raise_if(self._db._lib, self._db._lib.elitesql_txn_rollback(self._handle))
                 self.close()
 
     def close(self) -> None:
+        if self._native is not None:
+            self._native.close()
+            self._native = None
+            return
         with self._lock:
             if self._handle is not None:
                 handle, self._handle = self._handle, None
@@ -1339,3 +1511,12 @@ class Cursor:
 
     def __exit__(self, *_exc) -> None:
         self.close()
+
+
+from .aio import (  # noqa: E402
+    AsyncEliteSQL,
+    AsyncSidecarClient,
+    AsyncSidecarQueryCursor,
+    AsyncSidecarTransaction,
+    AsyncTransaction,
+)

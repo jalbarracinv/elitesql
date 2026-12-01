@@ -47,6 +47,12 @@ pub(crate) struct Manifest {
     /// not embed it and are upgraded on the first writable open.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub catalog: Option<Catalog>,
+    /// Commit version of the last segment rewrite/compaction that may have
+    /// pruned historical primary versions. Derived index runs at or above
+    /// this watermark can safely catch up incrementally on open without
+    /// rebuilding from scratch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_compaction_version: Option<u64>,
 }
 
 pub(crate) enum PublishOutcome {
@@ -67,6 +73,7 @@ impl Manifest {
             required_wal_id: 1,
             identity_high_water: BTreeMap::new(),
             catalog: Some(Catalog::new()),
+            last_compaction_version: Some(0),
         }
     }
 
