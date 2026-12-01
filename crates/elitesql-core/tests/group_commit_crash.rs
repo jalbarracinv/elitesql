@@ -70,7 +70,10 @@ fn grouped_crash_worker() {
                 }
                 tx.commit().unwrap();
                 let group = db.maintenance_stats().wal_sync_max_group_commits;
-                writeln!(ack, "{n} {group}").unwrap();
+                // Write the entire line in one O_APPEND write(2) call so SIGKILL
+                // cannot leave a half-written number that splices onto the next round.
+                let line = format!("{n} {group}\n");
+                ack.write_all(line.as_bytes()).unwrap();
                 ack.sync_data().unwrap();
                 if writer == 0 && sequence % 20 == 0 {
                     db.checkpoint().unwrap();

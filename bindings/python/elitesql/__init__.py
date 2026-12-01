@@ -19,6 +19,7 @@ Values: scalars map to Python natively; dates/times/timestamps arrive as
 
 from __future__ import annotations
 
+import array as _array
 import ctypes
 import datetime as _dt
 import json
@@ -322,6 +323,10 @@ def _encode_param(value: Any) -> Any:
             return value
         representation = "NaN" if math.isnan(value) else ("inf" if value > 0 else "-inf")
         return {"$t": "float64", "repr": representation}
+    if isinstance(value, _array.array) and value.typecode == "f":
+        return {"$t": "vector", "v": value.tolist()}
+    if isinstance(value, memoryview) and value.format == "f":
+        return {"$t": "vector", "v": value.tolist()}
     if isinstance(value, (bytes, bytearray, memoryview)):
         return {"$t": "blob", "hex": bytes(value).hex()}
     if isinstance(value, _dt.datetime):
