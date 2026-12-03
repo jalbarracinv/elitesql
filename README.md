@@ -64,13 +64,14 @@ db = EliteSQL("app.esql")
 | Phase 4 | C ABI (with snapshots), Python/Node bindings, CLI, repair, read-only, sidecar, docs | Complete |
 | Phase 5 | BM25 full-text, hybrid search (RRF), int8 vectors, blob chunking | Complete |
 | Cross-cutting | Database-wide memory governor, bounded SQL/index maintenance, typed SQL parameters | Complete |
+| Beta 0.2.0 | Native PyO3 extension, `asyncio` clients, all-in-one wheel (extension + `libelitesql` + CLI), graceful `SIGTERM` shutdown, incremental index recovery | Complete |
 
 Verification covers Rust and doc tests (MVCC, recovery, sorted bulk loading, bounded-memory execution,
 compaction, salvage, backup/restore, randomized model, SQL and parameter suites,
 query plans, three-valued NULL logic, text collation, sidecar auth and transport
 parity, vector recall, BM25/hybrid, blobs and read-only), crash injection with real
-`kill -9` of live processes, corruption and SQL-parser fuzzing, plus Python FFI
-parameter tests and real Node sidecar roundtrips. Run `bash scripts/acceptance.sh`
+`kill -9` of live processes, corruption and SQL-parser fuzzing, plus Python
+parameter, native-extension and `asyncio` tests and real Node sidecar roundtrips. Run `bash scripts/acceptance.sh`
 for formatting, Clippy, the workspace suite, FFI, both clients and external sort
 under a 128-descriptor limit. CI defines Linux/macOS and Rust 1.89/1.93.1 jobs,
 with Python 3.12 and Node.js 24 for the bindings.
@@ -117,8 +118,11 @@ invariants and offline integrity checks after reopening.
 
 EliteSQL runs over a Unix-socket sidecar in this concurrent test; SQLite is
 embedded in the generator processes. The isolated embedded-operation mix
-favors SQLite (45.19 µs versus EliteSQL's 72.84 µs weighted median cost).
-These are local workload measurements, not a maximum-user capacity claim.
+still favors SQLite: remeasured on 2026-12-01 with the native PyO3 extension,
+the weighted median cost is 42.19 µs for SQLite versus 57.14 µs for EliteSQL
+(28.30 µs versus 35.79 µs with a compound index), down from 72.84 µs through
+`ctypes`. These are local workload measurements, not a maximum-user capacity
+claim.
 
 With strict durability on both engines, the same service shows a much larger
 advantage: 15,148/16,956 ops/s at 100/500 users versus SQLite's best tested
@@ -138,7 +142,16 @@ the runner in [Performance](#performance).
 
 Python 3.9 or newer; Linux (x86_64, aarch64, glibc 2.28+) and macOS (Apple
 Silicon). The wheel contains the whole engine: no Rust, no compiler, no
-separate library to install.
+separate library to install. It carries three artifacts:
+
+- `_native.abi3.so`, the PyO3 extension, used on Python 3.11 and newer;
+- `libelitesql`, the C ABI loaded through `ctypes` on Python 3.9/3.10, or on
+  any version with `ELITESQL_USE_CTYPES=1`;
+- `bin/elitesql`, the CLI and sidecar server, also reachable as
+  `python -m elitesql`.
+
+Both paths expose the same API. The extension skips the JSON round trip and
+accepts `float32` buffers directly, so it is the faster of the two.
 
 ```bash
 pip install elitesql
@@ -155,14 +168,26 @@ To use changes made after the published release, build from source below.
 git clone https://github.com/jalbarracinv/elitesql.git
 cd elitesql
 pip install build wheel
-bash bindings/python/build_wheel.sh          # builds libelitesql and the wheel
+bash bindings/python/build_wheel.sh          # builds the extension, libelitesql, the CLI and the wheel
 pip install bindings/python/dist/elitesql-*.whl
 ```
 
 For development inside the checkout, `pip install -e ./bindings/python` after
 `cargo build --release -p elitesql-ffi` also works: the package finds the
-library in `target/release`. A library elsewhere is reached with
+library in `target/release` and, while no extension has been copied into the
+package, runs through `ctypes`. A library elsewhere is reached with
 `ELITESQL_LIB=/path/to/libelitesql.so` or `EliteSQL(path, lib_path=...)`.
+`ELITESQL_LIB` only applies on the `ctypes` path; an explicit `lib_path`
+selects that path even when the extension is present.
+
+The PyO3 extension is a separate crate outside the workspace. To use it from
+the checkout, build it and copy it into the package:
+
+```bash
+(cd crates/elitesql-py && PYO3_PYTHON=python3 cargo build --release)
+# macOS; on Linux the source file is lib_native.so
+cp crates/elitesql-py/target/release/lib_native.dylib bindings/python/elitesql/_native.abi3.so
+```
 
 ## Quick start (Python)
 
@@ -285,6 +310,11 @@ Replacing an embedding is a plain `UPDATE`; the index follows the committed
 row. Vector, filter and text search also work over the sidecar with the same
 method names.
 
+An embedding can be a list of floats or `array('f')`. With the native
+extension, embedded searches also take any contiguous `float32` buffer
+(`numpy.ndarray`, `array('f')`, `memoryview`) through the buffer protocol,
+without copying it into a Python list first.
+
 ### Snapshots, threads, and `asyncio`
 
 `EliteSQL` is thread-safe and releases the GIL on every engine call, so Python threads read and write in parallel. A snapshot is a stable read position while others keep committing:
@@ -379,6 +409,7 @@ elitesql query restored.esql "CREATE TABLE imported_docs (title text NOT NULL)"
 elitesql import restored.esql imported_docs < docs.jsonl
 elitesql repair damaged.esql rescued.esql    # salvage, never silent
 elitesql serve app.esql /tmp/elitesql.sock   # sidecar mode
+elitesql version
 ```
 
 The interactive shell buffers SQL across lines until it finds a terminating
@@ -444,6 +475,8 @@ Two limits to plan around, neither of which the Unix socket had:
 
 `--max-connections` (default 128) caps concurrent connections on **both** transports, since each one costs a thread; past the cap the server answers with a refusal instead of queueing.
 
+`SIGTERM` and `SIGINT` stop the server cleanly on both transports: it drains active connections, unlinks the Unix socket, syncs the WAL and consolidates derived indexes before exiting with status 0. A deploy or `systemctl restart` therefore leaves a database that passes `elitesql check` with no warnings; the [measured shutdown](benchmark.md#graceful-sigterm-shutdown-and-incremental-crash-recovery) took about 39 ms. `kill -9` remains safe, and is recovered on the next open.
+
 Requests and responses are each capped at 8 MiB. Compatibility `query` calls
 also cap buffered SELECT results at 10,000 rows. For larger unordered SELECTs,
 the protocol exposes `query_open`, `query_next` and `query_close`; Python wraps
@@ -495,7 +528,7 @@ await db.close();   // waits for requests already sent
 Int64 values beyond 2^53 arrive as `BigInt`, timestamps keep their microseconds
 (`timestampMicros(date)`), and JSON columns keep large integers exact.
 
-**C** — header at [crates/elitesql-ffi/include/elitesql.h](crates/elitesql-ffi/include/elitesql.h); `cargo build --release -p elitesql-ffi` produces `libelitesql`, the same library the Python binding loads.
+**C** — header at [crates/elitesql-ffi/include/elitesql.h](crates/elitesql-ffi/include/elitesql.h); `cargo build --release -p elitesql-ffi` produces `libelitesql`, the same library the Python binding loads on its `ctypes` path.
 
 ## Durability
 
@@ -598,7 +631,7 @@ to retain a complete 100K x 64-dimensional HNSW graph and avoid restart
 catch-up on an AWS `t3.large`; smaller deployments can explicitly select a
 tighter envelope with `--memory-mib`.
 
-For the larger 512 MiB ingest profile, use:
+For the fixed 512 MiB ingest profile, use:
 
 ```rust
 let opts = DbOptions::ingest_performance();
@@ -715,6 +748,8 @@ app.esql/
 
 The engine's golden rule: `Data files are canonical. Indexes are disposable.` If an index breaks, it is rebuilt from data; if the manifest breaks, the previous one is used; if the WAL has an incomplete entry, the whole entry is discarded (never half a commit).
 
+Rebuilding is the fallback, not the usual path. After a crash, equality and BM25 indexes whose immutable runs are at or above the last compaction watermark are kept, and only the keys touched since that manifest generation are caught up from the WAL. See [recovery](docs/recovery.md).
+
 ## Integrity checking
 
 ```rust
@@ -741,12 +776,21 @@ ELITESQL_FUZZ_ITERS=5000 cargo test --release --test corruption
 ## Performance
 
 [benchmark.md](benchmark.md) contains the current EliteSQL-versus-SQLite
-comparison, measured on 2026-09-26 on an Apple M5 with three repetitions per
-engine and workload. It covers transactional load at 1M/10M rows, identical
-parameterized SQL point reads, concurrent writers and the mini-SaaS simulator.
-Ratios above 1 favor EliteSQL; ranges and exact timing boundaries are in the
-report.
+comparison, measured on an Apple M5 with three repetitions per engine and
+workload. The Rust scale, concurrent-writer and mini-SaaS suites date from
+2026-09-26; the Python/AI workloads, the isolated Python operation costs and
+the shutdown/recovery timings were measured on 2026-12-01 with the PyO3
+extension. Ratios above 1 favor EliteSQL; ranges and exact timing boundaries
+are in the report.
 
+- **Durable async agents:** with strict durability on both engines,
+  `AsyncEliteSQL` commits 4.64×/7.94×/7.93× SQLite's transactions per second
+  at 10/50/100 concurrent agents, with lower p99 at every level.
+- **Filtered retrieval, 10,000 documents at 768 dimensions:** 21.99× faster
+  filtered vector search (quantized HNSW versus SQLite's exact scan), 6.48×
+  faster filtered text search (BM25 versus FTS5) and 9.53× faster hybrid RRF.
+  Seeding is slower, 3.26 s versus 0.15 s, because EliteSQL builds the HNSW
+  and BM25 indexes and SQLite builds no ANN index.
 - **Transactional load, Fast/OFF:** SQLite wins at 1M rows. At 10M rows,
   EliteSQL is 1.54× faster with 1K-row transactions; 10K-row transactions are
   effectively tied (0.99×, overlapping ranges).
@@ -756,26 +800,45 @@ report.
   in Fast/Balanced at one/four/eight writers. Safe with strict macOS flushes
   is near parity at one writer and reaches 3.83×/7.46× at four/eight writers;
   throughput gains do not imply lower commit p99 in every case.
-- **Mini-SaaS:** SQLite has lower isolated operation cost. Concurrent
-  throughput favors SQLite at 10 users and EliteSQL at 100; the 500-user
-  ranges overlap. See [the simulator results](#current-status) and the
-  benchmark for transport and operation-mix differences.
+- **Mini-SaaS:** SQLite has lower isolated operation cost (0.74× weighted,
+  0.79× with a compound index), although EliteSQL is faster on four of the
+  fifteen operations. Concurrent throughput in `Balanced` favors SQLite at 10
+  users and EliteSQL at 100; the 500-user ranges overlap. With strict
+  durability EliteSQL reaches 5.06×/23.90×/27.21× at 10/100/500 users. See
+  [the simulator results](#current-status) and the benchmark for transport
+  and operation-mix differences.
 
-Reproduce the paired suites, including SaaS, from the checkout:
+Reproduce the suites from the checkout:
 
 ```bash
+# Release binaries and the native PyO3 extension.
+cargo build --locked --release -p elitesql-ffi -p elitesql-cli
+(cd crates/elitesql-py && PYO3_PYTHON=python3 cargo build --release)
+# macOS; on Linux the source file is lib_native.so
+cp crates/elitesql-py/target/release/lib_native.dylib bindings/python/elitesql/_native.abi3.so
+
+# Python/AI workloads: durable async agents and filtered hybrid RAG.
+python3 examples/ai_benchmark/bench_ai.py
+
+# Isolated mini-SaaS operation cost through the Python binding.
+PYTHONPATH=bindings/python python3 examples/saas_simulation/ops_cost.py \
+  --products 5000 --users 20000 --iterations 200 --heavy-iterations 40 --repetitions 3
+
+# Rust scale and writer benches plus the concurrent mini-SaaS comparison.
 # Choose an unused output directory.
 out=benchmark-results/sqlite-comparison-local
 mkdir -p "$out"
 cargo bench --locked -p elitesql-core --bench scale_vs_sqlite \
   --bench concurrent_writers --no-run --message-format=json > "$out/build.jsonl"
-cargo build --locked --release -p elitesql-ffi -p elitesql-cli
 python3 scripts/compare-sqlite.py --output "$out" \
   --build-json "$out/build.jsonl" --repetitions 3 --saas-duration 30
 ```
 
-The runner records commands, source/binary hashes, exit statuses, resource
-logs and raw results, then regenerates the base `benchmark.md` report.
+The `compare-sqlite.py` runner records commands, source/binary hashes, exit
+statuses, resource logs and raw results, then regenerates the base
+`benchmark.md` report. See
+[examples/ai_benchmark/README.md](examples/ai_benchmark/README.md) for the
+Python/AI harness.
 Build comparisons, internal diagnostics and older measurements remain in
 [old_benchmark.md](old_benchmark.md). The
 [September 11 integrity/performance review](benchmark-results/review-2026-09-11/README.md)
@@ -968,8 +1031,9 @@ An `Async` mode lets commits proceed without waiting for indexing; search may
 lag behind recent writes. The optional `quantized` (int8) representation uses
 roughly 4× less space for index vector payloads; canonical row vectors remain
 exact. Historical ANN latency, memory and recall measurements are in
-[old_benchmark.md](old_benchmark.md). They are separate from the current
-SQLite comparison, which has no equivalent native SQLite ANN workload.
+[old_benchmark.md](old_benchmark.md). The current SQLite comparison measures
+filtered vector search against an exact scan over `float32` blobs, since
+SQLite has no native ANN index.
 
 ### Full-text and hybrid in Rust
 

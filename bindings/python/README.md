@@ -7,18 +7,29 @@ pip install elitesql
 ```
 
 Wheels for Linux x86_64/aarch64 (manylinux_2_28) and macOS arm64 ship the
-engine (`libelitesql`) inside the package; Python 3.9 or newer. Install from
-[PyPI](https://pypi.org/project/elitesql/) or use a wheel attached to a
+whole engine inside the package; Python 3.9 or newer. Each wheel carries the
+native PyO3 extension (`_native.abi3.so`), the C ABI library (`libelitesql`)
+and the `elitesql` CLI/sidecar binary, also reachable as `python -m elitesql`.
+Install from [PyPI](https://pypi.org/project/elitesql/) or use a wheel
+attached to a
 [GitHub Release](https://github.com/jalbarracinv/elitesql/releases).
 
-- `EliteSQL(path)`: embedded in-process over the C ABI (`libelitesql`).
-  ctypes releases the GIL on every foreign call, so threads truly
-  parallelize. The library is loaded from the package itself; a source
-  checkout also finds `target/release`, and `ELITESQL_LIB=/path` or
-  `EliteSQL(path, lib_path=...)` point anywhere else.
+- `EliteSQL(path)`: embedded in-process. Python 3.11 and newer use the PyO3
+  extension, which avoids the JSON round trip and accepts contiguous
+  `float32` buffers (`numpy.ndarray`, `array('f')`, `memoryview`) for vector
+  search. Python 3.9/3.10, `ELITESQL_USE_CTYPES=1` and
+  `EliteSQL(path, lib_path=...)` use `libelitesql` through `ctypes` instead.
+  On that path the library is loaded from the package, a source checkout
+  finds it in `target/release`, and `ELITESQL_LIB=/path` points anywhere
+  else. Both paths release the GIL on every engine call, so threads truly
+  parallelize.
+- `AsyncEliteSQL(path)`: the same embedded engine for `asyncio`, with async
+  transactions.
 - `SidecarClient(socket)`: client for the sidecar mode
   (`elitesql serve <db> <socket>`) for multi-worker deployments
   (gunicorn, uwsgi).
+- `AsyncSidecarClient(socket)`: the `asyncio` sidecar client over Unix or TCP
+  sockets, with transactions and async streaming cursors.
 
 ```python
 from elitesql import EliteSQL
@@ -45,10 +56,11 @@ include `None`, booleans, signed 64-bit integers, floats, strings, bytes,
 
 ## Building and releasing wheels
 
-`bash bindings/python/build_wheel.sh` builds `libelitesql` with Cargo, copies
-it into the package and produces `dist/elitesql-<version>-py3-none-<platform>.whl`
-(`pip install build wheel` first). `ELITESQL_LIB=` reuses an existing library
-and `ELITESQL_WHEEL_PLATFORM=` names the platform tag; Linux wheels meant for
+`bash bindings/python/build_wheel.sh` builds the PyO3 extension, `libelitesql`
+and the `elitesql` binary with Cargo, copies them into the package and produces
+`dist/elitesql-<version>-py3-none-<platform>.whl` (`pip install build wheel`
+first). `ELITESQL_PY_EXT=`, `ELITESQL_LIB=` and `ELITESQL_BIN=` reuse existing
+artifacts and `ELITESQL_WHEEL_PLATFORM=` names the platform tag; Linux wheels meant for
 distribution are built inside `quay.io/pypa/manylinux_2_28_<arch>` so they run
 on glibc 2.28 or newer.
 
