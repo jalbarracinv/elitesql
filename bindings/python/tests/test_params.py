@@ -147,8 +147,12 @@ class SidecarRequestIdTests(unittest.TestCase):
                 return answer
 
         client._file = Pipe()
-        client._sock = _socket.socket()
+        # A connected, idle pair: an unconnected socket reads as closed on
+        # Linux (select reports it readable and recv fails with ENOTCONN), so
+        # the client would take it for a server that hung up.
+        client._sock, peer = _socket.socketpair()
         self.addCleanup(client._sock.close)
+        self.addCleanup(peer.close)
         return client, sent
 
     def test_every_request_carries_an_id_the_response_must_echo(self):
