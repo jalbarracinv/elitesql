@@ -25,11 +25,16 @@ import datetime as _dt
 import json
 import math
 import os
+import select
 import socket
 import threading
+import weakref
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Optional
+
+# Kept equal to the Rust workspace version by scripts/check-versions.sh.
+__version__ = "0.2.0b2"
 
 __all__ = [
     "EliteSQL", "SidecarClient", "Snapshot", "Transaction", "SidecarTransaction", "Cursor",
@@ -72,11 +77,12 @@ class EliteSQLError(Exception):
     QUERY_INTERRUPTED = 18
     AUTH = 20              # sidecar: missing or wrong token
     TRANSACTION_EXPIRED = 21  # sidecar: rolled back at the deadline; retry as a whole
+    SERVER_BUSY = 22       # sidecar: connection limit reached; nothing was executed
 
     @property
     def retry_safe(self) -> bool:
         """True when nothing of the failed unit of work can have been published."""
-        return self.code in (self.CONFLICT_RETRY, self.TRANSACTION_EXPIRED)
+        return self.code in (self.CONFLICT_RETRY, self.TRANSACTION_EXPIRED, self.SERVER_BUSY)
 
     @property
     def maybe_published(self) -> bool:
@@ -106,6 +112,13 @@ def _candidate_paths() -> Iterable[Path]:
             break
 
 
+def _pep440(version: str) -> str:
+    """0.2.0-beta.1 -> 0.2.0b1, the spelling the Python package uses."""
+    for rust, pep in (("-alpha.", "a"), ("-beta.", "b"), ("-rc.", "rc")):
+        version = version.replace(rust, pep)
+    return version
+
+
 def _load_lib(explicit: Optional[str] = None) -> ctypes.CDLL:
     global _LIB
     with _LIB_LOCK:
@@ -113,6 +126,7 @@ def _load_lib(explicit: Optional[str] = None) -> ctypes.CDLL:
             return _LIB
         paths = [Path(explicit)] if explicit else list(_candidate_paths())
         last_err = None
+        mismatched = []
         for p in paths:
             if not p.is_file():
                 continue
@@ -121,9 +135,32 @@ def _load_lib(explicit: Optional[str] = None) -> ctypes.CDLL:
             except OSError as e:  # pragma: no cover
                 last_err = e
                 continue
-            _configure(lib)
+            try:
+                _configure(lib)
+            except AttributeError as missing:
+                # An older build of the same version (a forgotten
+                # target/release next to a fresh target/debug) lacks newer
+                # entry points: try the next candidate.
+                mismatched.append(f"{p} is an older build ({missing})")
+                continue
+            # A stale library (an old ELITESQL_LIB, a forgotten target/debug
+            # build) would run an older engine against this package's
+            # expectations, silently.
+            found = _pep440(lib.elitesql_version().decode())
+            if found != __version__ and os.environ.get("ELITESQL_ALLOW_VERSION_MISMATCH") != "1":
+                mismatched.append(f"{p} is {found}")
+                continue
             _LIB = lib
             return lib
+        if mismatched:
+            raise EliteSQLError(
+                8,
+                f"no matching libelitesql for this package ({__version__}; version mismatch "
+                "or an older build): "
+                + "; ".join(mismatched)
+                + ". Point ELITESQL_LIB at the matching library (or set "
+                "ELITESQL_ALLOW_VERSION_MISMATCH=1 to accept it).",
+            )
         raise EliteSQLError(
             8,
             "libelitesql not found; build it with `cargo build --release -p elitesql-ffi` "
@@ -208,6 +245,8 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.elitesql_checkpoint.argtypes = [ctypes.c_void_p]
     lib.elitesql_compact.restype = ctypes.c_uint32
     lib.elitesql_compact.argtypes = [ctypes.c_void_p]
+    lib.elitesql_health.restype = ctypes.c_uint32
+    lib.elitesql_health.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     lib.elitesql_check.restype = ctypes.c_uint32
     lib.elitesql_check.argtypes = [ctypes.c_char_p, ctypes.POINTER(ctypes.c_void_p)]
     lib.elitesql_repair.restype = ctypes.c_uint32
@@ -383,6 +422,21 @@ def _encode_params(params: Any) -> list[Any] | dict[str, Any]:
 
 # --- embedded (C ABI) --------------------------------------------------------
 
+# Open embedded handles, so a forked child can disown the ones it inherited.
+_OPEN_DATABASES: "weakref.WeakSet[EliteSQL]" = weakref.WeakSet()
+# Handles inherited across fork(). Never released in the child: destroying
+# one would wait for engine threads that only exist in the parent.
+_FORK_ORPHANS: list[Any] = []
+
+
+def _disown_inherited_databases() -> None:
+    for db in list(_OPEN_DATABASES):
+        db._disown_after_fork()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_disown_inherited_databases)
+
 
 class EliteSQL:
     """Embedded EliteSQL (native PyO3 extension when available, else C ABI via ctypes).
@@ -397,6 +451,9 @@ class EliteSQL:
         self._lifecycle = threading.Condition()
         self._active_calls = 0
         self._closing = False
+        # ctypes path: open snapshots and transactions, ended by close() so
+        # that it releases the database (the native path does this itself).
+        self._children: "weakref.WeakSet[Any]" = weakref.WeakSet()
         if (
             _NATIVE is not None
             and lib_path is None
@@ -412,6 +469,7 @@ class EliteSQL:
                 )
             except RuntimeError as exc:
                 _rethrow_native(exc)
+            _OPEN_DATABASES.add(self)
             return
         self._lib = _load_lib(lib_path)
         handle = ctypes.c_void_p()
@@ -431,6 +489,18 @@ class EliteSQL:
         )
         _raise_if(self._lib, status)
         self._handle = handle
+        _OPEN_DATABASES.add(self)
+
+    def _disown_after_fork(self) -> None:
+        """In a child process: make this inherited handle unusable without
+        destroying it (see `_FORK_ORPHANS`)."""
+        _FORK_ORPHANS.append((self._native, self._handle))
+        self._native = None
+        self._handle = None
+        self._forked = True
+        # The parent's lock may have been held by another thread at fork.
+        self._lifecycle = threading.Condition()
+        self._active_calls = 0
 
     # -- lifecycle
     def close(self) -> None:
@@ -439,6 +509,15 @@ class EliteSQL:
             self._native = None
             native.close()
             return
+        with self._lifecycle:
+            if self._handle is None:
+                return
+        # Each pins the engine (and its process lock) through the C handle.
+        for child in list(getattr(self, "_children", ())):
+            try:
+                child.close()
+            except Exception:
+                pass
         with self._lifecycle:
             if self._handle is None:
                 return
@@ -470,6 +549,13 @@ class EliteSQL:
         """
         with self._lifecycle:
             if self._handle is None or self._closing:
+                if getattr(self, "_forked", False):
+                    raise EliteSQLError(
+                        8,
+                        "this database handle was inherited across fork(); it stays open "
+                        "in the parent. Open the database after forking (one process at a "
+                        "time), or share it between processes through `elitesql serve`.",
+                    )
                 raise EliteSQLError(8, "database is closed")
             self._active_calls += 1
             return self._handle
@@ -675,7 +761,9 @@ class EliteSQL:
         with self._lease() as db_handle:
             status = self._lib.elitesql_snapshot_open(db_handle, ctypes.byref(handle))
         _raise_if(self._lib, status)
-        return Snapshot(self, handle)
+        snapshot = Snapshot(self, handle)
+        self._children.add(snapshot)
+        return snapshot
 
     def transaction(self) -> "Transaction":
         """Begin an atomic multi-operation transaction.
@@ -694,7 +782,9 @@ class EliteSQL:
         with self._lease() as db_handle:
             status = self._lib.elitesql_txn_begin(db_handle, ctypes.byref(handle))
         _raise_if(self._lib, status)
-        return Transaction(self, handle)
+        transaction = Transaction(self, handle)
+        self._children.add(transaction)
+        return transaction
 
     def run_transaction(self, operation, retries: int = 3):
         """Run a caller-declared re-executable unit and retry conflicts.
@@ -712,7 +802,7 @@ class EliteSQL:
                 return result
             except EliteSQLError as error:
                 tx.rollback()
-                if error.code != 9 or attempt + 1 == retries:
+                if not error.retry_safe or attempt + 1 == retries:
                     raise
             except Exception:
                 tx.rollback()
@@ -741,6 +831,31 @@ class EliteSQL:
         with self._lease() as handle:
             status = self._lib.elitesql_compact(handle)
         _raise_if(self._lib, status)
+
+    def health(self) -> dict[str, Any]:
+        """Whether the database still accepts writes, for a health endpoint.
+
+        Returns ``{"writable": bool, "fenced": str | None,
+        "last_maintenance_error": str | None, "version": str}`` (the same
+        shape as ``SidecarClient.health()``). After a failed disk sync, an
+        uncertain publication or an internal error the engine refuses every
+        write until the database is reopened, and ``fenced`` says why; reads
+        keep working. Restart the process (or ``close()`` and open again)
+        when ``writable`` is false. ``last_maintenance_error`` is the latest
+        background failure (for example a full disk) and does not by itself
+        stop writes.
+        """
+        native = self._native
+        if native is not None:
+            try:
+                return dict(native.health())
+            except RuntimeError as exc:
+                _rethrow_native(exc)
+        out = ctypes.c_void_p()
+        with self._lease() as handle:
+            status = self._lib.elitesql_health(handle, ctypes.byref(out))
+        _raise_if(self._lib, status)
+        return json.loads(_take_string(self._lib, out))
 
     @property
     def version(self) -> str:
@@ -1007,7 +1122,18 @@ class SidecarClient:
 
     Each client owns one connection; it is thread-safe (a lock serializes
     request/response pairs). Create one per worker process.
+
+    After a lost connection (a timeout, a sidecar restart) the call that saw
+    it raises ``IO``; the next call opens a new connection, unless a
+    transaction or streaming cursor was in progress on the lost one. A
+    client inherited through ``fork()`` (gunicorn ``--preload``) opens its
+    own connection in the child instead of sharing the parent's socket.
     """
+
+    # Class-level defaults keep the attributes defined for instances built
+    # without __init__ (test doubles).
+    _session: Optional[str] = None
+    _pid: Optional[int] = None
 
     def __init__(self, socket_path: str | os.PathLike | None = None, *,
                  host: Optional[str] = None, port: Optional[int] = None,
@@ -1026,14 +1152,51 @@ class SidecarClient:
         self._lock = threading.Lock()
         self._next_id = 0
         self._broken: Optional[str] = None
+        # "transaction" or "cursor" while one holds the connection.
+        self._session: Optional[str] = None
+        self._pid = os.getpid()
         self._connect()
 
+    def _reconnect(self) -> None:
+        if self._session is not None:
+            raise EliteSQLError(
+                EliteSQLError.IO,
+                f"sidecar connection is unusable ({self._broken}); it was lost during a "
+                f"{self._session}, whose outcome on the server is unknown",
+            )
+        broken = self._broken
+        # Cleared first: over TCP the new connection authenticates through
+        # `_exchange`, which would otherwise try to reconnect again.
+        self._broken = None
+        try:
+            self._connect()
+        except BaseException as error:
+            self._broken = broken
+            self._close_streams()
+            if isinstance(error, OSError):
+                raise EliteSQLError(
+                    EliteSQLError.IO, f"cannot reconnect to sidecar: {error}"
+                ) from error
+            raise
+
     def _connect(self) -> None:
+        self._pid = os.getpid()
+        previous = getattr(self, "_sock", None)
+        if previous is not None:
+            try:
+                previous.close()
+            except OSError:
+                pass
         if self._path is not None:
-            self._sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-            if self._timeout is not None:
-                self._sock.settimeout(self._timeout)
-            self._sock.connect(self._path)
+            sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            try:
+                if self._timeout is not None:
+                    sock.settimeout(self._timeout)
+                sock.connect(self._path)
+            except BaseException:
+                sock.close()
+                raise
+            self._sock = sock
             self._file = self._sock.makefile("rwb")
             return
         self._sock = socket.create_connection((self._host, self._port), timeout=self._timeout)
@@ -1043,16 +1206,38 @@ class SidecarClient:
         self._file = self._sock.makefile("rwb")
         self._authenticate()
 
+    def _peer_closed(self) -> bool:
+        """Without blocking: did the server close this connection? Pending
+        data (a refusal line) is not a close; it is read with the response."""
+        try:
+            readable, _, _ = select.select([self._sock], [], [], 0)
+            if not readable:
+                return False
+            return self._sock.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):
+            return True
+
+    def _pending_refusal(self) -> Optional[EliteSQLError]:
+        """After a failed write: the server's id-less error line, if one is
+        already buffered."""
+        try:
+            line = self._file.readline()
+            response = json.loads(line) if line else None
+        except (OSError, ValueError):
+            return None
+        if isinstance(response, dict) and "id" not in response and not response.get("ok"):
+            return EliteSQLError(
+                int(response.get("code", EliteSQLError.IO)),
+                str(response.get("error", "sidecar refused the connection")),
+            )
+        return None
+
     def _authenticate(self) -> None:
         """Sent before anything else; the server refuses every other op first."""
         self._call({"op": "auth", "token": self._token}, _locked=False)
 
     def close(self) -> None:
-        try:
-            self._file.close()
-            self._sock.close()
-        except OSError:
-            pass
+        self._close_streams()
 
     def __enter__(self) -> "SidecarClient":
         return self
@@ -1061,6 +1246,10 @@ class SidecarClient:
         self.close()
 
     def _call(self, request: dict, _locked: bool = True) -> Any:
+        if self._pid is not None and self._pid != os.getpid() and _locked:
+            # Inherited across fork() while another parent thread may have
+            # held the lock: it is never released in this process.
+            self._lock = threading.Lock()
         if _locked:
             with self._lock:
                 return self._exchange(request)
@@ -1077,8 +1266,21 @@ class SidecarClient:
         use: consuming a late response as the answer to a *later* request
         would silently return the wrong data.
         """
+        if self._pid is not None and self._pid != os.getpid():
+            # Inherited across fork(): the parent (or a sibling) uses this
+            # socket too, and request ids would collide, so one process could
+            # read another's rows. Drop the inherited copy and use our own
+            # (closing it here does not shut the parent's connection down).
+            self._close_streams()
+            self._broken = "inherited from the parent process"
+            self._session = None
+            self._next_id = 0
+        if self._broken is None and self._session is None and self._peer_closed():
+            # Closed while idle (--idle-timeout, a server restart): nothing
+            # was sent yet, so reconnecting is safe and the call proceeds.
+            self._break("the server closed the idle connection")
         if self._broken is not None:
-            raise EliteSQLError(EliteSQLError.IO, f"sidecar connection is unusable: {self._broken}")
+            self._reconnect()
         self._next_id += 1
         request_id = self._next_id
         request = dict(request, id=request_id)
@@ -1086,6 +1288,21 @@ class SidecarClient:
         try:
             self._file.write(payload)
             self._file.flush()
+        except OSError as error:
+            # A server that refused this connection ("too many connections")
+            # wrote why and closed; the write then fails, but the reason is
+            # still waiting to be read. Report it rather than a bare I/O error.
+            # (Not after a timeout: reading would wait that long again.)
+            refusal = (
+                None
+                if isinstance(error, (socket.timeout, TimeoutError))
+                else self._pending_refusal()
+            )
+            self._break(str(error))
+            if refusal is not None:
+                raise refusal from error
+            raise EliteSQLError(EliteSQLError.IO, f"sidecar I/O error: {error}") from error
+        try:
             line = self._file.readline()
         except (socket.timeout, TimeoutError) as error:
             self._break(f"timed out waiting for the response to request {request_id}")
@@ -1105,6 +1322,14 @@ class SidecarClient:
                 "have been published: verify before retrying",
             )
         response = json.loads(line)
+        if "id" not in response and not response.get("ok"):
+            # A message about the connection itself (for example "too many
+            # connections"), not an answer: report the server's own error.
+            self._break(str(response.get("error", "refused by the sidecar")))
+            raise EliteSQLError(
+                int(response.get("code", EliteSQLError.IO)),
+                str(response.get("error", "sidecar refused the connection")),
+            )
         if response.get("id") != request_id:
             self._break(f"response id {response.get('id')!r} does not match request {request_id}")
             raise EliteSQLError(EliteSQLError.IO, "sidecar response/request mismatch; connection closed")
@@ -1114,14 +1339,28 @@ class SidecarClient:
 
     def _break(self, reason: str) -> None:
         self._broken = reason
-        try:
-            self._file.close()
-            self._sock.close()
-        except OSError:
-            pass
+        self._close_streams()
+
+    def _close_streams(self) -> None:
+        # Separately: closing the file flushes any unsent request, which
+        # fails on a dead connection and must not skip closing the socket.
+        for stream in (getattr(self, "_file", None), getattr(self, "_sock", None)):
+            if stream is None:
+                continue
+            try:
+                stream.close()
+            except OSError:
+                pass
 
     def ping(self) -> bool:
+        """Proves the sidecar answers; see ``health()`` for whether it can write."""
         return self._call({"op": "ping"}) == "pong"
+
+    def health(self) -> dict[str, Any]:
+        """Same as ``EliteSQL.health()``, for the sidecar's database, plus
+        ``handler_panics``: requests whose handler panicked since the server
+        started (each closed only its own connection)."""
+        return dict(self._call({"op": "health"}))
 
     def query(self, sql: str, params: Any = None) -> Any:
         request: dict[str, Any] = {"op": "query", "sql": sql}
@@ -1146,8 +1385,9 @@ class SidecarClient:
         self._lock.acquire()
         try:
             self._call({"op": "begin"}, _locked=False)
+            self._session = "transaction"
             return SidecarTransaction(self)
-        except Exception:
+        except BaseException:
             self._lock.release()
             raise
 
@@ -1163,7 +1403,7 @@ class SidecarClient:
                 return result
             except EliteSQLError as error:
                 tx.rollback()
-                if error.code != 9 or attempt + 1 == retries:
+                if not error.retry_safe or attempt + 1 == retries:
                     raise
             except Exception:
                 tx.rollback()
@@ -1269,7 +1509,8 @@ class SidecarQueryCursor:
             opened = client._call(request, _locked=False)
             self.columns = list(opened.get("columns", []))
             self._active = True
-        except Exception:
+            client._session = "cursor"
+        except BaseException:
             client._lock.release()
             raise
 
@@ -1327,12 +1568,14 @@ class SidecarQueryCursor:
     def _finish(self) -> None:
         if self._active:
             self._active = False
+            self._client._session = None
             self._client._lock.release()
 
     def close(self) -> None:
         if self._active:
             try:
-                self._client._call({"op": "query_close"}, _locked=False)
+                if self._client._broken is None:
+                    self._client._call({"op": "query_close"}, _locked=False)
             finally:
                 self._finish()
         self._done = True
@@ -1359,12 +1602,19 @@ class SidecarTransaction:
     def __init__(self, client: SidecarClient):
         self._client = client
         self._active = True
+        # The server already rolled this transaction back (code 21).
+        self._expired = False
         self.committed_version: Optional[int] = None
 
     def _call(self, request: dict[str, Any]) -> Any:
         if not self._active:
             raise EliteSQLError(8, "transaction is closed")
-        return self._client._call(request, _locked=False)
+        try:
+            return self._client._call(request, _locked=False)
+        except EliteSQLError as error:
+            if error.code == EliteSQLError.TRANSACTION_EXPIRED:
+                self._expired = True
+            raise
 
     @staticmethod
     def _record(value: dict[str, Any]) -> dict[str, Any]:
@@ -1407,6 +1657,7 @@ class SidecarTransaction:
     def _finish(self) -> None:
         if self._active:
             self._active = False
+            self._client._session = None
             self._client._lock.release()
 
     def commit(self) -> int:
@@ -1418,7 +1669,10 @@ class SidecarTransaction:
 
     def rollback(self) -> None:
         try:
-            if self._active:
+            # After code 21 the server already rolled back: asking again would
+            # answer "no active transaction" and hide the retryable 21. A lost
+            # connection has nothing left to roll back either.
+            if self._active and not self._expired and self._client._broken is None:
                 self._call({"op": "rollback"})
         finally:
             self._finish()

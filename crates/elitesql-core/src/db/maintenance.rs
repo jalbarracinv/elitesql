@@ -22,7 +22,7 @@ pub(super) fn checkpoint_measured(shared: &Arc<Shared>, cs: &mut CommitState) ->
 }
 
 pub(super) fn wait_for_background_checkpoint(shared: &Arc<Shared>) -> Result<()> {
-    let mut status = shared.background_checkpoint.lock().unwrap();
+    let mut status = shared.background_checkpoint.lock_unpoisoned();
     while status.running {
         status = shared
             .background_checkpoint_done
@@ -41,7 +41,7 @@ pub(super) fn wait_for_background_checkpoint(shared: &Arc<Shared>) -> Result<()>
 }
 
 pub(super) fn take_background_checkpoint_error(shared: &Shared) -> Result<()> {
-    let mut status = shared.background_checkpoint.lock().unwrap();
+    let mut status = shared.background_checkpoint.lock_unpoisoned();
     if !status.running {
         if let Some(message) = status.last_error.take() {
             if std::mem::take(&mut status.commit_unknown) {
@@ -61,12 +61,27 @@ pub(super) fn lock_commit_for_maintenance<'a>(shared: &'a Arc<Shared>) -> Result
         wait_for_background_checkpoint(shared)?;
         wait_for_background_derived(shared)?;
         let guard = lock_commit_after_group_sync(shared);
-        let derived_running = shared.background_derived.lock().unwrap().running;
+        let derived_running = shared.background_derived.lock_unpoisoned().running;
         if shared.state.read().unwrap().index.frozen.is_none() && !derived_running {
             return Ok(guard);
         }
         drop(guard);
     }
+}
+
+/// Exclusive maintenance (checkpoint, DDL, compaction, bulk load): takes the
+/// maintenance exclusion and the whole maintenance pool first, then the
+/// commit mutex. Holding the exclusion means no background checkpoint or
+/// derived publication is in flight, so the commit mutex is reached without
+/// waiting on one; commits keep flowing while this waits for the pool.
+pub(super) fn lock_commit_with_maintenance_lease(
+    shared: &Arc<Shared>,
+) -> Result<(CommitGuard<'_>, MaintenanceLease)> {
+    ensure_canonical_writable(shared)?;
+    let lease = Db::acquire_maintenance_memory(shared);
+    let cs = lock_commit_for_maintenance(shared)?;
+    shared.faults.panic_point("maintenance_commit_locked");
+    Ok((cs, lease))
 }
 
 pub(super) fn wait_vector_indexing_shared(shared: &Shared) -> Result<()> {
@@ -100,9 +115,19 @@ pub(super) fn lock_commit_after_group_sync(shared: &Arc<Shared>) -> CommitGuard<
 }
 
 pub(super) fn ensure_canonical_writable(shared: &Shared) -> Result<()> {
-    if let Some(message) = shared.canonical_error.lock().unwrap().as_ref() {
+    if let Some(message) = shared
+        .canonical_error
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .as_ref()
+    {
         return Err(Error::CommitUnknown(format!(
             "database writes are fenced until reopen after an uncertain canonical publication: {message}"
+        )));
+    }
+    if let Some(lock) = shared.poisoned_lock() {
+        return Err(Error::CommitUnknown(format!(
+            "database writes are fenced until reopen: an internal panic interrupted an operation holding the {lock} lock"
         )));
     }
     Ok(())
@@ -118,7 +143,7 @@ pub(super) fn publication_sync_error(
     };
     let message =
         format!("{operation} was renamed into place, but syncing its directory failed: {error}");
-    *shared.canonical_error.lock().unwrap() = Some(message.clone());
+    *shared.canonical_error.lock_unpoisoned() = Some(message.clone());
     Some(Error::CommitUnknown(message))
 }
 
@@ -158,7 +183,14 @@ pub(super) fn publish_catalog_generation_locked(
 }
 
 pub(super) fn fence_writes(shared: &Shared, message: impl Into<String>) {
-    *shared.canonical_error.lock().unwrap() = Some(message.into());
+    let mut fenced = shared
+        .canonical_error
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    // Keep the first cause: it is the one an operator needs.
+    if fenced.is_none() {
+        *fenced = Some(message.into());
+    }
 }
 
 pub(super) fn background_checkpoint_supported(shared: &Shared) -> bool {
@@ -181,11 +213,16 @@ pub(super) fn schedule_frozen_checkpoint(
     if !background_checkpoint_supported(shared) {
         return Ok(false);
     }
-    let mut status = shared.background_checkpoint.lock().unwrap();
-    if status.running {
+    let mut status = shared
+        .background_checkpoint
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    // A failed job's error is reported to the next commit before another
+    // job starts; after a failure the thawed generation can reach the soft
+    // threshold before that commit arrives.
+    if status.running || status.last_error.is_some() {
         return Ok(false);
     }
-    debug_assert!(status.last_error.is_none(), "checked before WAL commit");
     status.commit_unknown = false;
     let (job, retained_index_bytes) = {
         let mut state = shared.state.write().unwrap();
@@ -221,14 +258,13 @@ pub(super) fn schedule_frozen_checkpoint(
     status.running = true;
     let sent = shared
         .checkpoint_tx
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .as_ref()
         .is_some_and(|sender| sender.send(job).is_ok());
     if !sent {
         status.running = false;
         drop(status);
-        thaw_frozen_checkpoint_locked(shared);
+        thaw_frozen_checkpoint_locked(shared, cs);
         return Ok(false);
     }
     shared.memory_governor.record_index_consolidation();
@@ -236,15 +272,20 @@ pub(super) fn schedule_frozen_checkpoint(
 }
 
 pub(super) fn thaw_frozen_checkpoint(shared: &Arc<Shared>) {
-    let _commit = shared.commit.lock();
-    thaw_frozen_checkpoint_locked(shared);
+    let mut commit = shared.commit.lock();
+    thaw_frozen_checkpoint_locked(shared, &mut commit);
 }
 
-pub(super) fn thaw_frozen_checkpoint_locked(shared: &Arc<Shared>) {
+/// Returns a frozen generation whose publication failed to the active
+/// delta. Its bytes count toward the soft checkpoint threshold again, so
+/// the next commit past it retries promptly instead of after another full
+/// `memtable_max_bytes`.
+pub(super) fn thaw_frozen_checkpoint_locked(shared: &Arc<Shared>, cs: &mut CommitState) {
     let mut state = shared.state.write().unwrap();
     let Some(frozen) = state.index.frozen.take() else {
         return;
     };
+    let before = state.index_delta_memory_bytes();
     for (table, ids) in frozen.delta.iter() {
         let active = Arc::make_mut(state.index.delta.entry(table.clone()).or_default());
         for (id, versions) in ids.iter() {
@@ -253,6 +294,9 @@ pub(super) fn thaw_frozen_checkpoint_locked(shared: &Arc<Shared>) {
     }
     let retained = state.index_delta_memory_bytes();
     drop(state);
+    cs.memtable_bytes = cs
+        .memtable_bytes
+        .saturating_add(retained.saturating_sub(before) as u64);
     shared.memory_governor.set_index_delta_bytes(retained);
 }
 
@@ -406,7 +450,7 @@ pub(super) fn flush_frozen_checkpoint_inner(
     // Protect the prepared run from another publisher's orphan cleanup. This
     // mutex never serializes ordinary commits, and primary compaction releases
     // its maintenance memory before acquiring it, preserving lock order.
-    let _publication = shared.primary_manifest_publication.lock().unwrap();
+    let _publication = shared.primary_manifest_publication.lock_unpoisoned();
     let file = if job.first_primary_run {
         "primary.pidx".to_owned()
     } else {
@@ -506,6 +550,7 @@ pub(super) fn flush_frozen_checkpoint_inner(
 
     // Reserve the recovery extent durably before any commit can enter the
     // successor. Both manifest copies must know it before swapping writers.
+    shared.faults.pause_point("checkpoint_before_wal_swap");
     let (mut old_wal, tail_len, mut new_primary_runs) = {
         let mut cs = lock_commit_after_group_sync(shared);
         if cs.wal().id != job.wal_id || cs.wal().len < job.wal_cutoff {
@@ -549,9 +594,23 @@ pub(super) fn flush_frozen_checkpoint_inner(
     // the consecutive WAL chain from the still-current manifest.
     reserved_wals.armed = false;
 
-    if let WalAppendOutcome::SyncFailed(error) = old_wal.sync_data() {
-        let _commit = shared.commit.lock();
-        thaw_frozen_checkpoint_locked(shared);
+    let old_wal_sync = if shared.faults.fail("old_wal_sync") {
+        WalAppendOutcome::SyncFailed(std::io::Error::other("injected old WAL sync failure"))
+    } else {
+        old_wal.sync_data()
+    };
+    if let WalAppendOutcome::SyncFailed(error) = old_wal_sync {
+        // In Balanced/Fast the old WAL may hold acknowledged commits that
+        // never reached storage, while later commits already go to its
+        // successor. A crash would leave a torn WAL followed by a non-empty
+        // one, which recovery must refuse. Stop writes now, exactly as the
+        // commit and timer barriers do, so the chain stays recoverable.
+        fence_after_wal_sync_failure(shared, &error);
+        let mut commit = shared.commit.lock();
+        if let Some(wal) = commit.wal.as_mut() {
+            wal.poison_after_sync_failure(&error);
+        }
+        thaw_frozen_checkpoint_locked(shared, &mut commit);
         return Err(error.into());
     }
 
@@ -618,8 +677,8 @@ pub(super) fn flush_frozen_checkpoint_inner(
     let manifest_outcome = match published_manifest.publish(&shared.dir) {
         Ok(outcome) => outcome,
         Err(error) => {
-            let _commit = shared.commit.lock();
-            thaw_frozen_checkpoint_locked(shared);
+            let mut commit = shared.commit.lock();
+            thaw_frozen_checkpoint_locked(shared, &mut commit);
             return Err(error);
         }
     };
@@ -672,7 +731,7 @@ pub(super) fn flush_frozen_checkpoint_inner(
     let publication_error =
         publication_sync_error(shared, "background checkpoint manifest", manifest_outcome);
     if publication_error.is_none() {
-        cleanup_orphans(
+        if let Err(error) = cleanup_orphans(
             &shared.dir,
             &Manifest {
                 format_version: FORMAT_VERSION,
@@ -684,7 +743,14 @@ pub(super) fn flush_frozen_checkpoint_inner(
                 catalog: Some(job.catalog.clone()),
                 last_compaction_version,
             },
-        )?;
+        ) {
+            // The publication is complete; leftover files are only space and
+            // the next writable open removes them.
+            record_maintenance_error(
+                shared,
+                format!("orphan cleanup after checkpoint failed: {error}"),
+            );
+        }
     }
     shared
         .primary_checkpoint_bytes_written
@@ -1030,7 +1096,7 @@ pub(super) fn checkpoint_locked(shared: &Arc<Shared>, cs: &mut CommitState) -> R
     let retained = shared.state.read().unwrap().index_delta_memory_bytes();
     shared.memory_governor.set_index_delta_bytes(retained);
     if publication_error.is_none() {
-        cleanup_orphans(
+        if let Err(error) = cleanup_orphans(
             &shared.dir,
             &Manifest {
                 format_version: FORMAT_VERSION,
@@ -1042,7 +1108,14 @@ pub(super) fn checkpoint_locked(shared: &Arc<Shared>, cs: &mut CommitState) -> R
                 catalog: Some(shared.state.read().unwrap().catalog.clone()),
                 last_compaction_version,
             },
-        )?;
+        ) {
+            // The publication is complete; leftover files are only space and
+            // the next writable open removes them.
+            record_maintenance_error(
+                shared,
+                format!("orphan cleanup after checkpoint failed: {error}"),
+            );
+        }
     }
     publication_error.map_or(Ok(()), Err)
 }
@@ -1055,7 +1128,7 @@ pub(super) fn schedule_frozen_derived(
     memory: MaintenanceLease,
 ) -> Result<bool> {
     let vector_ready = shared.vector_backlog.load(AtomicOrdering::SeqCst) == 0;
-    let mut status = shared.background_derived.lock().unwrap();
+    let mut status = shared.background_derived.lock_unpoisoned();
     if status.running {
         return Ok(false);
     }
@@ -1135,8 +1208,7 @@ pub(super) fn schedule_frozen_derived(
     status.running = true;
     let sent = shared
         .derived_tx
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .as_ref()
         .is_some_and(|sender| sender.send(job).is_ok());
     if !sent {
@@ -1151,9 +1223,12 @@ pub(super) fn schedule_frozen_derived(
 }
 
 pub(super) fn wait_for_background_derived(shared: &Arc<Shared>) -> Result<()> {
-    let mut status = shared.background_derived.lock().unwrap();
+    let mut status = shared.background_derived.lock_unpoisoned();
     while status.running {
-        status = shared.background_derived_done.wait(status).unwrap();
+        status = shared
+            .background_derived_done
+            .wait(status)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
     }
     if let Some(message) = status.last_error.take() {
         return Err(Error::Io(std::io::Error::other(format!(
@@ -1218,7 +1293,7 @@ pub(super) fn flush_frozen_derived_inner(
     mut job: DerivedCheckpointJob,
     stage: &mut String,
 ) -> Result<()> {
-    let _publication = shared.derived_manifest_publication.lock().unwrap();
+    let _publication = shared.derived_manifest_publication.lock_unpoisoned();
     let indexes_dir = shared.dir.join(INDEXES_DIR);
     let vectors_dir = shared.dir.join(VECTORS_DIR);
     fs::create_dir_all(&indexes_dir)?;
@@ -1913,7 +1988,8 @@ pub(super) fn rebuild_derived_indexes_after_rewrite(
         .collect();
     let mut rebuilt_vector = HashMap::new();
     for (table, def) in vector_definitions {
-        let resident = build_one_vector_index(
+        let built = build_vector_index_runs(
+            &shared.dir,
             &st.blobs,
             st.catalog
                 .table(&table)
@@ -1922,20 +1998,9 @@ pub(super) fn rebuild_derived_indexes_after_rewrite(
             &st.index,
             &st.readers,
             budget,
+            version,
         )?;
-        let path = vidx_path(&shared.dir, &table, &def.column);
-        let tmp = path.with_extension("vidx.tmp");
-        resident.dump_file(&tmp, &table, &def.column, &def, version)?;
-        fs::rename(&tmp, &path)?;
-        let (mut mapped, dump_version) = VecIdx::load_mmap_file(&path, &table, &def.column, &def)?;
-        if dump_version != version {
-            return Err(Error::Corrupt(
-                "rewritten vector index has the wrong generation".into(),
-            ));
-        }
-        publish_vector_manifest(&shared.dir, &table, &def.column, version, &mut mapped)?;
-        cleanup_vector_run_orphans(&shared.dir, &table, &def.column, &mapped);
-        rebuilt_vector.insert((table, def.column.clone()), IndexCell::new(mapped));
+        rebuilt_vector.insert((table, def.column.clone()), IndexCell::new(built));
     }
     st.vector = rebuilt_vector;
 

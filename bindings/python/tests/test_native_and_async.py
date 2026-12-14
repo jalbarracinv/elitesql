@@ -13,6 +13,9 @@ from pathlib import Path
 PYTHON_BINDING = Path(__file__).resolve().parents[1]
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(PYTHON_BINDING))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _support import require  # noqa: E402
 
 from elitesql import (  # noqa: E402
     AsyncEliteSQL,
@@ -25,8 +28,9 @@ from elitesql import (  # noqa: E402
 
 class NativePyO3Tests(unittest.TestCase):
     def test_native_extension_roundtrip_and_zero_copy_float32_vectors(self):
-        if _NATIVE is None:
-            self.skipTest("_native PyO3 extension not built")
+        if os.environ.get("ELITESQL_USE_CTYPES") == "1":
+            self.skipTest("the ctypes path is forced for this run")
+        require(self, _NATIVE is not None, "_native PyO3 extension not built")
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "native.esql"
             with EliteSQL(db_path) as db:
@@ -138,8 +142,7 @@ class AsyncClientTests(unittest.TestCase):
         bin_path = REPO / "target" / "debug" / "elitesql"
         if not bin_path.exists():
             bin_path = REPO / "target" / "release" / "elitesql"
-        if not bin_path.exists():
-            self.skipTest("elitesql CLI binary not built")
+        require(self, bin_path.exists(), "elitesql CLI binary not built")
 
         async def run():
             with tempfile.TemporaryDirectory() as tmp:

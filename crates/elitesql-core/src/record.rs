@@ -205,7 +205,7 @@ impl Record {
     /// the payload happens to store.
     pub fn sorted_iter(&self) -> Vec<(&str, &Value)> {
         let mut pairs = self.iter().collect::<Vec<_>>();
-        pairs.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+        pairs.sort_unstable_by_key(|(name, _)| *name);
         pairs
     }
 }

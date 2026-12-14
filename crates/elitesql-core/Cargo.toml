@@ -13,6 +13,14 @@ crc32fast = "1"
 memmap2 = "0.9"
 parking_lot = "0.12"
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[features]
+# Test-only fault points armed through `ELITESQL_FAULT` or `Db::faults()`.
+# Never enabled in published builds.
+fault-injection = []
+
 [dev-dependencies]
 criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 libc = "0.2"

@@ -246,7 +246,9 @@ pub(crate) enum Expr {
         list: Vec<Literal>,
         negated: bool,
     },
-    And(Box<Expr>, Box<Expr>),
-    Or(Box<Expr>, Box<Expr>),
+    /// N-ary: a flat chain `a AND b AND c ...` is one node, so traversals
+    /// iterate over it instead of recursing once per term.
+    And(Vec<Expr>),
+    Or(Vec<Expr>),
     Not(Box<Expr>),
 }

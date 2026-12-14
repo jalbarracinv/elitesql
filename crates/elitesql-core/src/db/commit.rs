@@ -39,6 +39,7 @@ pub(super) fn finish_or_wait_wal_sync(
             .is_some_and(|active| Arc::ptr_eq(active, &group)),
         "the elected WAL sync group stays active until its leader completes"
     );
+    shared.faults.pause_point("commit_before_group_sync");
     let sync_started = Instant::now();
     let outcome = cs.wal().sync_data();
     let sync_time = sync_started.elapsed();
@@ -150,11 +151,43 @@ pub(super) fn commit_staged(
     // the mutex did, and the queueing hop costs five times the median latency
     // (7.6 ms against 1.4 at 500 in-flight requests) for throughput inside
     // run-to-run noise. The queue has to shorten, not move.
-    if is_coordinated_insert_candidate(&prepared) {
-        coordinate_commit(shared, prepared)
-    } else {
-        finish_prepared_commit(shared, prepared)
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        if is_coordinated_insert_candidate(&prepared) {
+            coordinate_commit(shared, prepared)
+        } else {
+            finish_prepared_commit(shared, prepared)
+        }
+    }));
+    outcome.unwrap_or_else(|panic| Err(recover_from_commit_panic(shared, panic.as_ref())))
+}
+
+pub(super) fn panic_message(panic: &(dyn std::any::Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".into())
+}
+
+/// A panic inside a commit leaves its outcome unknown: the WAL record may or
+/// may not have been appended, and in-memory state may be half applied.
+/// Fence writes (the database must be reopened, which re-validates the WAL),
+/// release anyone waiting on the interrupted sync group, and report
+/// `CommitUnknown` instead of unwinding into the caller.
+pub(super) fn recover_from_commit_panic(
+    shared: &Shared,
+    panic: &(dyn std::any::Any + Send),
+) -> Error {
+    let message = format!("internal panic during commit: {}", panic_message(panic));
+    fence_writes(shared, message.clone());
+    let mut cs = shared.commit.lock();
+    if let Some(group) = cs.wal_sync_group.take() {
+        group.complete(Err(message.clone()));
     }
+    if let Some(wal) = cs.wal.as_mut() {
+        wal.poison_after_sync_failure(&std::io::Error::other(message.clone()));
+    }
+    Error::CommitUnknown(message)
 }
 
 /// Whether a commit may join a coordinated batch.
@@ -428,7 +461,7 @@ pub(super) fn prepare_commit(
 pub(super) fn coordinate_commit(shared: &Arc<Shared>, prepared: PreparedCommit) -> Result<u64> {
     let request = Arc::new(CoordinatedCommit::new(prepared));
     let mut leader = {
-        let mut coordinator = shared.commit_coordinator.lock().unwrap();
+        let mut coordinator = shared.commit_coordinator.lock_unpoisoned();
         coordinator.queue.push_back(request.clone());
         if coordinator.active {
             false
@@ -451,7 +484,7 @@ pub(super) fn coordinate_commit(shared: &Arc<Shared>, prepared: PreparedCommit) 
                 );
             }
             let batch = {
-                let mut coordinator = shared.commit_coordinator.lock().unwrap();
+                let mut coordinator = shared.commit_coordinator.lock_unpoisoned();
                 if let Some(promoted) = coordinator.promoted_at.take() {
                     shared
                         .coordinator_handoffs
@@ -463,8 +496,22 @@ pub(super) fn coordinate_commit(shared: &Arc<Shared>, prepared: PreparedCommit) 
                 let take = coordinator.queue.len().min(COMMIT_COORDINATOR_MAX_BATCH);
                 coordinator.queue.drain(..take).collect::<Vec<_>>()
             };
-            process_coordinated_batch(shared, batch);
-            let mut coordinator = shared.commit_coordinator.lock().unwrap();
+            // Every member must be completed even if the leader panics, or
+            // they and every later coordinated commit wait forever.
+            let members = batch.clone();
+            if let Err(panic) = catch_unwind(AssertUnwindSafe(|| {
+                shared.faults.panic_point("coordinator_leader");
+                process_coordinated_batch(shared, batch)
+            })) {
+                let error = recover_from_commit_panic(shared, panic.as_ref());
+                for member in &members {
+                    member.complete_if_pending(|| Error::CommitUnknown(error.to_string()));
+                }
+            }
+            let mut coordinator = shared
+                .commit_coordinator
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
             if let Some(next) = coordinator.queue.front().cloned() {
                 coordinator.promoted_at = Some(Instant::now());
                 next.promote_to_leader();
@@ -482,6 +529,9 @@ pub(super) fn coordinate_commit(shared: &Arc<Shared>, prepared: PreparedCommit) 
     }
 }
 
+// Newer Rust renames `fetch_update` to `try_update`, which the 1.89
+// toolchain CI still builds with does not have.
+#[allow(deprecated)]
 pub(super) fn should_coalesce_safe_batch(shared: &Shared) -> bool {
     if shared.opts.durability != Durability::Safe || shared.opts.safe_group_commit_delay_us == 0 {
         return false;
@@ -510,8 +560,7 @@ pub(super) fn process_coordinated_batch(shared: &Arc<Shared>, batch: Vec<Arc<Coo
         .map(|request| {
             request
                 .prepared
-                .lock()
-                .unwrap()
+                .lock_unpoisoned()
                 .take()
                 .expect("coordinated commit is processed once")
         })
@@ -682,7 +731,7 @@ fn count_obsolete(
 
 fn record_obsolete(shared: &Shared, operations: u64, bytes: u64) {
     if operations > 0 {
-        let mut auto = shared.auto_compaction_state.lock().unwrap();
+        let mut auto = shared.auto_compaction_state.lock_unpoisoned();
         auto.debt_operations = auto.debt_operations.saturating_add(operations);
         auto.estimated_reclaimable_bytes = auto.estimated_reclaimable_bytes.saturating_add(bytes);
     }
@@ -693,7 +742,7 @@ fn send_vector_jobs(shared: &Shared, jobs: Vec<VecJob>) {
     if jobs.is_empty() {
         return;
     }
-    let tx = shared.vector_tx.lock().unwrap();
+    let tx = shared.vector_tx.lock_unpoisoned();
     if let Some(tx) = tx.as_ref() {
         shared
             .vector_backlog
@@ -740,7 +789,7 @@ fn post_commit_maintenance(
         return Ok(());
     }
     let mut cs = lock_commit_after_group_sync(shared);
-    if derived_schedule_needed && !shared.background_derived.lock().unwrap().running {
+    if derived_schedule_needed && !shared.background_derived.lock_unpoisoned().running {
         let derived_bytes = shared.state.read().unwrap().derived_delta_memory_bytes();
         shared
             .derived_delta_size_walks
@@ -760,13 +809,17 @@ fn post_commit_maintenance(
         // primary checkpoint instead of waiting for that reservation while
         // holding the mutex. A later commit schedules it; hard index pressure
         // waits outside the mutex.
-        if shared.background_derived.lock().unwrap().running {
+        if shared.background_derived.lock_unpoisoned().running {
             return Ok(());
         }
         let frozen_running = shared.state.read().unwrap().index.frozen.is_some();
         if !frozen_running {
-            let memory = acquire_frozen_lease(shared, cs.memtable_bytes as usize);
-            let _ = schedule_frozen_checkpoint(shared, &mut cs, memory)?;
+            // Never wait for the maintenance exclusion with the commit mutex
+            // held (see `assert_commit_not_held`). If another task holds it,
+            // a later commit schedules this soft-threshold checkpoint.
+            if let Some(memory) = try_acquire_frozen_lease(shared, cs.memtable_bytes as usize) {
+                let _ = schedule_frozen_checkpoint(shared, &mut cs, memory)?;
+            }
         }
     }
     Ok(())
@@ -804,8 +857,7 @@ pub(super) fn finish_coordinated_insert_batch(
     debug_assert!(prepared.iter().all(is_coordinated_insert_candidate));
     if shared
         .background_checkpoint
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .last_error
         .is_some()
     {
@@ -985,7 +1037,12 @@ pub(super) fn finish_coordinated_insert_batch(
     let synced_bytes = records.iter().fold(0u64, |total, record| {
         total.saturating_add(record.len() as u64)
     });
-    if let Err(error) = cs.wal().append_commits_unflushed(&records) {
+    // A fence raised after this batch's members passed their first check
+    // (for example a failed WAL sync of the previous group) must stop them
+    // before anything reaches the WAL.
+    let appended = ensure_canonical_writable(shared)
+        .and_then(|()| cs.wal().append_commits_unflushed(&records));
+    if let Err(error) = appended {
         drop(cs);
         let message = error.to_string();
         return Ok(BatchOutcome {
@@ -1126,7 +1183,7 @@ pub(super) fn finish_coordinated_insert_batch(
         end_version,
     );
     if let Err(error) = result {
-        let mut status = shared.background_checkpoint.lock().unwrap();
+        let mut status = shared.background_checkpoint.lock_unpoisoned();
         status.commit_unknown = matches!(&error, Error::CommitUnknown(_));
         status.last_error = Some(format!("post-commit maintenance failed: {error}"));
     }
@@ -1399,7 +1456,7 @@ pub(super) fn finish_prepared_commit(
                     state.has_frozen_derived(),
                 )
             };
-            let derived_running = shared.background_derived.lock().unwrap().running;
+            let derived_running = shared.background_derived.lock_unpoisoned().running;
             if derived_running {
                 drop(cs);
                 wait_for_background_derived(shared)?;
@@ -1407,9 +1464,30 @@ pub(super) fn finish_prepared_commit(
                     maintenance_wait_time.saturating_add(maintenance_wait_started.elapsed());
                 continue;
             }
+            // A running primary checkpoint holds the maintenance exclusion
+            // and needs this mutex to swap the WAL: wait for it outside.
+            if shared.state.read().unwrap().index.frozen.is_some() {
+                drop(cs);
+                wait_for_background_checkpoint(shared)?;
+                maintenance_wait_time =
+                    maintenance_wait_time.saturating_add(maintenance_wait_started.elapsed());
+                continue;
+            }
             if derived_bytes > 0 || has_frozen_derived {
-                wait_vector_indexing_shared(shared)?;
-                let memory = acquire_frozen_lease(shared, derived_bytes);
+                if shared.vector_backlog.load(AtomicOrdering::SeqCst) > 0 {
+                    drop(cs);
+                    wait_vector_indexing_shared(shared)?;
+                    maintenance_wait_time =
+                        maintenance_wait_time.saturating_add(maintenance_wait_started.elapsed());
+                    continue;
+                }
+                let Some(memory) = try_acquire_frozen_lease(shared, derived_bytes) else {
+                    drop(cs);
+                    shared.maintenance_serial.wait_idle();
+                    maintenance_wait_time =
+                        maintenance_wait_time.saturating_add(maintenance_wait_started.elapsed());
+                    continue;
+                };
                 if schedule_frozen_derived(shared, memory)? {
                     drop(cs);
                     wait_for_background_derived(shared)?;
@@ -1418,14 +1496,13 @@ pub(super) fn finish_prepared_commit(
                     continue;
                 }
             }
-            if shared.state.read().unwrap().index.frozen.is_some() {
+            let Some(memory) = try_acquire_frozen_lease(shared, cs.memtable_bytes as usize) else {
                 drop(cs);
-                wait_for_background_checkpoint(shared)?;
+                shared.maintenance_serial.wait_idle();
                 maintenance_wait_time =
                     maintenance_wait_time.saturating_add(maintenance_wait_started.elapsed());
                 continue;
-            }
-            let memory = acquire_frozen_lease(shared, cs.memtable_bytes as usize);
+            };
             if schedule_frozen_checkpoint(shared, &mut cs, memory)? {
                 drop(cs);
                 wait_for_background_checkpoint(shared)?;
@@ -1482,6 +1559,9 @@ pub(super) fn finish_prepared_commit(
     set_encoded_commit_version(&mut bytes, commit_version);
     wal_encode_time = wal_encode_time.saturating_add(wal_encode_started.elapsed());
     let wal_append_started = Instant::now();
+    // Re-checked under the commit mutex: the first check ran before this
+    // commit queued, and a fence may have been raised since.
+    ensure_canonical_writable(shared)?;
     cs.wal().append_commit_unflushed(&bytes)?;
     if rebased_rows > 0 {
         shared
@@ -1624,7 +1704,7 @@ pub(super) fn finish_prepared_commit(
         // post-commit checkpoint failure into an apparent transaction
         // failure that callers might retry. Defer it to the next write before
         // that write reaches its own durability point.
-        let mut status = shared.background_checkpoint.lock().unwrap();
+        let mut status = shared.background_checkpoint.lock_unpoisoned();
         status.commit_unknown = matches!(&error, Error::CommitUnknown(_));
         status.last_error = Some(format!("post-commit maintenance failed: {error}"));
     }

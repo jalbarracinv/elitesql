@@ -235,6 +235,14 @@ Current limits of the server mode, so you can tell what it is not:
   timings (lock wait and hold, validation, WAL append, apply, the wait for the
   state write lock) and query-memory admission counters since the server
   opened the database; load tests diff two snapshots.
+- **Supervision.** `{"op":"health"}` reports whether the database accepts
+  writes (`writable`, and `fenced` with the reason when it does not) and
+  `handler_panics`. An internal panic while serving a request closes only that
+  connection; if it interrupted the engine mid-operation, the engine fences
+  writes until it is reopened and keeps serving reads. In production run the
+  server under a supervisor (systemd, Docker `restart:`) with
+  `--exit-on-fence`, so a fenced server exits non-zero and the restart's
+  reopen re-validates the WAL.
 - **Connections are capped** (`--max-connections`, default 128) because each one
   costs a thread. Past the cap the server answers with a refusal rather than
   queueing.
@@ -481,6 +489,9 @@ WHERE NOT age = 30       -- drops rows where age IS NULL: NOT UNKNOWN is UNKNOWN
 WHERE age NOT IN (1, NULL)  -- always empty: the NULL might have been the match
 WHERE age = 30 OR age IS NULL   -- how to include NULLs deliberately
 ```
+
+A statement may hold up to 100,000 `AND`/`OR` terms in total; past that it
+is rejected with an error. For long lists of values, prefer `IN (...)`.
 
 `IS NULL` / `IS NOT NULL` are the only tests that always return a definite answer. `AND`/`OR` follow the usual tables: `FALSE AND UNKNOWN` is `FALSE`, `TRUE OR UNKNOWN` is `TRUE`, and everything else touching `UNKNOWN` stays `UNKNOWN`. `HAVING` applies the same rule, so a group whose aggregate is `NULL` does not pass.
 
@@ -980,9 +991,12 @@ Comparing or ordering by a vector fails with an explicit error. Nearest-neighbou
 
 Heuristic, no cost model:
 
-1. `WHERE id = '...'` → direct point lookup.
+1. `WHERE id = '...'` → direct point lookup; `WHERE id IN (...)` → one point
+   lookup per listed id (`POINT LOOKUPS` in `EXPLAIN`).
 2. Equality on an indexed column → index lookup.
-3. Any other filter → full scan + filter.
+3. Any other filter → full scan + filter. `UPDATE` and `DELETE` stream the
+   scan in bounded batches; only the rows they change are held, by their
+   transaction.
 4. Single-table filters are pushed **below** the join.
 5. Joins: when the new side has a useful equality index (including `id`), bounded index probes; otherwise a partitioned Grace Hash Join using the query spill budget.
 
@@ -1075,6 +1089,44 @@ secondary discrepancies are rebuildable warnings; invalid canonical state is
 an error. The checker needs temporary disk proportional to the data, and its
 structural parsers can hold segment/WAL files and their entries in memory; it
 is not a constant-RSS online scan.
+
+### When the database refuses to open: a torn WAL with a successor
+
+An incomplete record is truncated automatically only at the end of the last
+WAL. If one ends in an incomplete record and the next WAL already holds
+commits, opening the database (and `elitesql check`) fails with:
+
+```text
+corrupt database: wal N: incomplete record before a successor WAL with commits
+```
+
+Opening at the valid prefix would silently drop the commits in the
+successor, so the engine refuses instead. This can follow a power loss during
+a checkpoint under `balanced` or `fast` durability, when commits had already
+gone to the new WAL but the end of the old one never reached storage, or a
+storage fault. To recover:
+
+1. Stop every process that uses the database (the app, `elitesql serve`).
+2. Salvage into a new directory. The damaged database is only read:
+
+   ```sh
+   elitesql repair app.esql app-repaired.esql
+   ```
+
+   It replays the valid prefix of the torn WAL and the commits of its
+   successors. Exit status 4 (`PARTIAL`) with the note `torn tail at offset
+   …` is expected here: the incomplete record was a commit that never
+   completed. Any skipped entry is listed and needs review.
+3. Validate the copy: `elitesql check app-repaired.esql` must print
+   `ok: database validates`.
+4. Swap the directories, keeping the original until the app is verified:
+
+   ```sh
+   mv app.esql app.esql.damaged && mv app-repaired.esql app.esql
+   ```
+
+Do not delete or truncate WAL files by hand: `repair` keeps the successor's
+commits, which removing them would lose.
 
 ## Reference performance
 

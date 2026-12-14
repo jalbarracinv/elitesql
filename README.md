@@ -4,7 +4,7 @@
 
 # EliteSQL
 
-> **Beta release `0.2.0-beta.1` (`0.2.0b1` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. Minor API refinements may still occur before 1.0.
+> **Beta release `0.2.0-beta.2` (`0.2.0b2` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. Minor API refinements may still occur before 1.0.
 
 > **A tiny operational database for AI-native apps.**
 > Records, SQL, concurrent durable transactions, BM25, and native HNSW in one `pip install`.
@@ -341,11 +341,25 @@ async with AsyncSidecarClient("/tmp/elitesql.sock") as client:
             consume(row)
 ```
 
+`AsyncEliteSQL` runs engine calls on the event loop's default executor, which
+the application and DNS lookups share. Pass
+`executor=concurrent.futures.ThreadPoolExecutor(...)` to give the database its
+own threads. Cancelling a coroutine (a client that disconnected from FastAPI,
+a timeout around the call) is safe on both clients: an interrupted
+`transaction()` is rolled back, and an interrupted sidecar request drops its
+connection instead of reading a late answer as the next one's.
+
+`close()` closes for real: open snapshots are released and open transactions
+rolled back, so the database can be reopened as soon as it returns.
+
 ### Multiple processes: gunicorn, uwsgi, cron jobs
 
 A database directory is owned by one process. When several processes need it,
 run `elitesql serve` and connect each worker with `SidecarClient`; the API is
-the same, the engine is the same, only the transport changes. See
+the same, the engine is the same, only the transport changes. An embedded
+handle inherited through `fork()` (gunicorn `--preload`) refuses every call in
+the child with a clear error instead of sharing the parent's engine; a
+`SidecarClient` inherited the same way opens its own connection in the child. See
 [the sidecar section](#multi-worker-and-remote-the-sidecar-mode) and the
 runnable demo in `examples/gunicorn_demo/run_demo.sh`.
 
@@ -473,7 +487,17 @@ Two limits to plan around, neither of which the Unix socket had:
 - **No encryption.** Traffic and the token itself travel in cleartext. Bind loopback and cross machines through an SSH tunnel (`ssh -N -L 7070:127.0.0.1:7070 user@db-host`), a VPN, or a private network. The server warns on startup when the bind address is not loopback.
 - **Latency changes the performance profile.** TCP adds network round trips to every request; embedded benchmark timings do not predict remote latency. Measure on the intended network. If you only need several workers, keep them on one host with the Unix socket.
 
-`--max-connections` (default 128) caps concurrent connections on **both** transports, since each one costs a thread; past the cap the server answers with a refusal instead of queueing.
+`--max-connections` (default 128) caps concurrent connections on **both** transports, since each one costs a thread; past the cap the server answers with a refusal (code 22, retry-safe) instead of queueing. The cap is lowered at startup, with a warning, when the descriptor limit (`ulimit -n`) cannot hold two descriptors per connection.
+
+For supervision:
+
+- `{"op":"health"}` reports `writable` and, when the database refuses writes, why (`fenced`). `ping` only proves the process answers: after a failed WAL sync or an internal error the engine keeps serving reads but fences writes until it is reopened.
+- `--exit-on-fence` makes the server exit non-zero as soon as that happens, so a supervisor restarts it and the reopen re-validates the WAL. Use it in production.
+- A panic while serving a request closes only that connection and counts in `handler_panics` (`health`, `stats`). If it interrupted the engine mid-operation the engine fences writes, and `--exit-on-fence` then restarts the server as above.
+- `--idle-timeout <seconds>` closes connections that sit idle with no transaction or cursor; TCP connections also use keepalive.
+- `--txn-timeout <seconds>` (default 30) rolls back a transaction or cursor that waits that long for its next request. The connection stays open and the next request of that transaction is answered with code 21 (retry-safe).
+
+Clients reconnect on the next call after a lost connection (a timeout, a server restart), except in the middle of a transaction or streaming cursor, whose outcome on the server is unknown: those calls fail with code 1 (`IO`).
 
 `SIGTERM` and `SIGINT` stop the server cleanly on both transports: it drains active connections, unlinks the Unix socket, syncs the WAL and consolidates derived indexes before exiting with status 0. A deploy or `systemctl restart` therefore leaves a database that passes `elitesql check` with no warnings; the [measured shutdown](benchmark.md#graceful-sigterm-shutdown-and-incremental-crash-recovery) took about 39 ms. `kill -9` remains safe, and is recovered on the next open.
 
@@ -495,7 +519,8 @@ What the server mode is **not**, so the boundaries are clear:
 - **Explicit transactions are connection-bound.** The sidecar protocol exposes
   `begin`, `query_in_txn`, `commit` and `rollback`; the Python
   `SidecarClient.transaction()` wrapper pins the connection until completion.
-  A remote transaction is rolled back on disconnect or after 30 seconds.
+  A remote transaction is rolled back on disconnect, or after `--txn-timeout`
+  (30 seconds by default) without a request.
 - **No replication, no failover, no connection multiplexing.** One process owns the directory; if it is down, the database is unreachable.
 
 Use TCP when the app genuinely has to live on another machine — to give it separate resources, for instance. To scale workers, keep them on one host with the Unix socket and skip the network entirely.
@@ -553,7 +578,28 @@ barrier on a duplicated file handle with the commit mutex released, so an
 fsync never stalls the commit pipeline. If a sync fails, a `Safe` commit
 returns `CommitUnknown` (the write is visible, its durability is not) and in
 every mode further writes are fenced until the database is reopened and its
-WAL chain re-validated.
+WAL chain re-validated. The fence also covers commits that were already
+waiting when the sync failed, a failed sync of the previous WAL during a
+checkpoint, and an internal panic during a commit or while any engine lock
+was held (the engine state, a DDL, the commit mutex): a panicking commit
+returns `CommitUnknown` instead of unwinding, every other caller is released
+with an error rather than left waiting, and later calls get a clean error
+instead of panicking in turn. `Db::write_fence()` reports whether, and why, writes are fenced.
+
+From Python, `db.health()` (also `await adb.health()`, and
+`SidecarClient.health()` for the sidecar) returns
+`{"writable", "fenced", "last_maintenance_error", "version"}` (the sidecar
+adds `handler_panics`). Poll it from
+your application's health endpoint and restart the process (or `close()` and
+open the database again) when `writable` is false; a process that keeps
+running fenced answers reads but fails every write:
+
+```python
+@app.get("/health")
+async def health():
+    report = await adb.health()
+    return JSONResponse(report, status_code=200 if report["writable"] else 503)
+```
 
 **macOS:** `fsync` does not flush the drive's write cache, so `Safe` survives
 a process or kernel crash but not a power loss unless you set
@@ -685,6 +731,11 @@ compaction share the maintenance pool, and compaction streams its output rather
 than duplicating the database in heap memory. A read-only open reuses valid
 mapped indexes; if recovery would require a resident delta larger than its pool
 it returns `Error::MemoryLimit` instead of risking an unbounded startup spike.
+A writable open in the same situation (a crash during a slow checkpoint, or a
+smaller pool than the process that crashed) opens and checkpoints at once.
+Vector graphs are built from canonical data as bounded mmap runs, half the
+maintenance pool at a time, so `CREATE VECTOR INDEX` and index rebuilds no
+longer fail on tables larger than the pool.
 
 ## Automatic compaction
 
@@ -693,11 +744,19 @@ worker. Updates, deletes, and replaced record versions accumulate compaction
 debt; a checkpoint evaluates how much immutable segment space can actually be
 reclaimed. EliteSQL compacts when both the obsolete-operation threshold
 (10,000 rows) and reclaimable ratio (25%) are reached, or when reclaimable
-space reaches 256 MiB, or the database reaches 64 segments. Automatic attempts
-are rate-limited to one per minute.
+space reaches 256 MiB, or the database reaches 64 segments. A compaction
+rewrites the whole database, so the segment count alone triggers it only
+while the segments total at most `max_segments_rewrite_bytes` (256 MiB), or
+when at least 5% is reclaimable; past that size an insert-only database is
+compacted by count only at 16 × `max_segments`, to bound open files.
+Automatic attempts are rate-limited to one per minute.
 
 Live snapshots are always preserved. Reads continue during most of the rewrite;
-writes wait behind the final serialized maintenance operation. `Db::compact()`
+writes wait behind the final serialized maintenance operation. Vector, BM25
+and equality indexes stay in place across a compaction (only a DDL rewrite
+rebuilds them), so searches keep working during it. A compaction checks for
+free space before it starts, removes its partial output if it fails, and is
+cancelled when the database closes. `Db::compact()`
 and `elitesql compact app.esql` remain available for an immediate manual run.
 The policy can be tuned—or disabled for controlled benchmarks—through
 `DbOptions::auto_compaction`:

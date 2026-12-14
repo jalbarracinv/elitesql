@@ -1006,14 +1006,11 @@ pub(crate) fn merge_paged_indexes_latest_value(
     let mut writer = PagedWriter::create(target, dump_version, None)?;
     let mut key = Vec::new();
     let mut newest = Vec::new();
-    loop {
-        let Some(next_key) = heads
-            .iter()
-            .filter_map(|entry| entry.map(|(key, _)| key))
-            .min()
-        else {
-            break;
-        };
+    while let Some(next_key) = heads
+        .iter()
+        .filter_map(|entry| entry.map(|(key, _)| key))
+        .min()
+    {
         key.clear();
         key.extend_from_slice(next_key);
         newest.clear();

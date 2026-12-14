@@ -15,6 +15,8 @@ Designed for FastAPI, Uvicorn, LangGraph, PydanticAI, and MCP servers:
 from __future__ import annotations
 
 import asyncio
+import concurrent.futures
+import functools
 import json
 import os
 import random
@@ -48,8 +50,23 @@ def _encode_vector_for_json(vector: Any) -> list[float]:
     return [float(x) for x in vector]
 
 
+async def _run_in(
+    executor: Optional[concurrent.futures.Executor], fn: Callable[..., T], *args: Any
+) -> T:
+    if executor is None:
+        return await asyncio.to_thread(fn, *args)
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(executor, functools.partial(fn, *args))
+
+
 class AsyncEliteSQL:
-    """Asyncio interface to an embedded EliteSQL database."""
+    """Asyncio interface to an embedded EliteSQL database.
+
+    Engine calls run on worker threads. By default that is the event loop's
+    default executor, which the application, DNS lookups and other libraries
+    share; pass ``executor=ThreadPoolExecutor(...)`` to give the database
+    its own threads, so slow durable commits cannot starve them.
+    """
 
     def __init__(
         self,
@@ -59,7 +76,9 @@ class AsyncEliteSQL:
         lib_path: Optional[str] = None,
         memory: Optional[dict[str, Any]] = None,
         full_fsync: bool = False,
+        executor: Optional[concurrent.futures.Executor] = None,
     ):
+        self._executor = executor
         self._db = EliteSQL(
             path,
             durability=durability,
@@ -69,6 +88,9 @@ class AsyncEliteSQL:
             full_fsync=full_fsync,
         )
 
+    async def _run(self, fn: Callable[..., T], *args: Any) -> T:
+        return await _run_in(self._executor, fn, *args)
+
     async def __aenter__(self) -> "AsyncEliteSQL":
         return self
 
@@ -76,10 +98,10 @@ class AsyncEliteSQL:
         await self.close()
 
     async def close(self) -> None:
-        await asyncio.to_thread(self._db.close)
+        await self._run(self._db.close)
 
     async def query(self, sql: str, params: Any = None) -> Any:
-        return await asyncio.to_thread(self._db.query, sql, params)
+        return await self._run(self._db.query, sql, params)
 
     async def create_vector_index(
         self,
@@ -91,7 +113,7 @@ class AsyncEliteSQL:
         ef_construction: Optional[int] = None,
         quantized: bool = False,
     ) -> None:
-        await asyncio.to_thread(
+        await self._run(
             self._db.create_vector_index,
             table,
             column,
@@ -103,7 +125,7 @@ class AsyncEliteSQL:
         )
 
     async def create_text_index(self, table: str, column: str) -> None:
-        await asyncio.to_thread(self._db.create_text_index, table, column)
+        await self._run(self._db.create_text_index, table, column)
 
     async def search_vector(
         self,
@@ -114,7 +136,7 @@ class AsyncEliteSQL:
         filter: Optional[dict[str, Any]] = None,
         ef_search: Optional[int] = None,
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
+        return await self._run(
             self._db.search_vector, table, column, vector, top_k, filter, ef_search
         )
 
@@ -127,7 +149,7 @@ class AsyncEliteSQL:
         filter: Optional[dict[str, Any]] = None,
         columns: Optional[list[str]] = None,
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
+        return await self._run(
             self._db.search_text, table, column, query, top_k, filter, columns
         )
 
@@ -140,18 +162,22 @@ class AsyncEliteSQL:
         filter: Optional[dict[str, Any]] = None,
         ef_search: Optional[int] = None,
     ) -> list[dict[str, Any]]:
-        return await asyncio.to_thread(
+        return await self._run(
             self._db.search_hybrid, table, text, vector, top_k, filter, ef_search
         )
 
     async def checkpoint(self) -> None:
-        await asyncio.to_thread(self._db.checkpoint)
+        await self._run(self._db.checkpoint)
+
+    async def health(self) -> dict[str, Any]:
+        """See ``EliteSQL.health()``."""
+        return await self._run(self._db.health)
 
     async def compact(self) -> None:
-        await asyncio.to_thread(self._db.compact)
+        await self._run(self._db.compact)
 
     def transaction(self) -> "AsyncTransaction":
-        return AsyncTransaction(self._db)
+        return AsyncTransaction(self._db, self._executor)
 
     async def run_transaction(
         self,
@@ -174,12 +200,24 @@ class AsyncEliteSQL:
 class AsyncTransaction:
     """Async context manager for an embedded EliteSQL transaction."""
 
-    def __init__(self, db: EliteSQL):
+    def __init__(self, db: EliteSQL, executor: Optional[concurrent.futures.Executor] = None):
         self._db = db
+        self._executor = executor
         self._tx = None
 
     async def __aenter__(self) -> "AsyncTransaction":
-        self._tx = await asyncio.to_thread(self._db.transaction)
+        begun = asyncio.ensure_future(_run_in(self._executor, self._db.transaction))
+        try:
+            self._tx = await asyncio.shield(begun)
+        except asyncio.CancelledError:
+            # The worker thread still opens the transaction; roll it back as
+            # soon as it exists instead of leaving its snapshot pinned.
+            def rollback_orphan(future: "asyncio.Future[Any]") -> None:
+                if not future.cancelled() and future.exception() is None:
+                    future.result().rollback()
+
+            begun.add_done_callback(rollback_orphan)
+            raise
         return self
 
     async def __aexit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
@@ -188,9 +226,9 @@ class AsyncTransaction:
         tx = self._tx
         self._tx = None
         if exc_type is None:
-            await asyncio.to_thread(tx.commit)
+            await _run_in(self._executor, tx.commit)
         else:
-            await asyncio.to_thread(tx.rollback)
+            await _run_in(self._executor, tx.rollback)
 
     def _require(self):
         if self._tx is None:
@@ -199,34 +237,34 @@ class AsyncTransaction:
 
     async def query(self, sql: str, params: Any = None) -> Any:
         tx = self._require()
-        return await asyncio.to_thread(tx.query, sql, params)
+        return await _run_in(self._executor, tx.query, sql, params)
 
     async def insert(self, table: str, record: dict[str, Any]) -> dict[str, Any]:
         tx = self._require()
-        return await asyncio.to_thread(tx.insert, table, record)
+        return await _run_in(self._executor, tx.insert, table, record)
 
     async def get(self, table: str, id: str) -> Optional[dict[str, Any]]:
         tx = self._require()
-        return await asyncio.to_thread(tx.get, table, id)
+        return await _run_in(self._executor, tx.get, table, id)
 
     async def update(self, table: str, id: str, patch: dict[str, Any]) -> None:
         tx = self._require()
-        await asyncio.to_thread(tx.update, table, id, patch)
+        await _run_in(self._executor, tx.update, table, id, patch)
 
     async def delete(self, table: str, id: str) -> bool:
         tx = self._require()
-        return await asyncio.to_thread(tx.delete, table, id)
+        return await _run_in(self._executor, tx.delete, table, id)
 
     async def commit(self) -> int:
         tx = self._require()
         self._tx = None
-        return await asyncio.to_thread(tx.commit)
+        return await _run_in(self._executor, tx.commit)
 
     async def rollback(self) -> None:
         if self._tx is not None:
             tx = self._tx
             self._tx = None
-            await asyncio.to_thread(tx.rollback)
+            await _run_in(self._executor, tx.rollback)
 
 
 class AsyncSidecarClient:
@@ -254,21 +292,49 @@ class AsyncSidecarClient:
         self._writer: Optional[asyncio.StreamWriter] = None
         self._lock = asyncio.Lock()
         self._next_id = 0
+        # "transaction" or "cursor" while one holds the connection. Server
+        # state of that kind lives on the connection, so a lost connection
+        # must not be silently replaced in the middle of one.
+        self._session: Optional[str] = None
 
     async def connect(self) -> "AsyncSidecarClient":
+        """Open the connection (and authenticate over TCP). Calls do this
+        lazily, and again after a lost connection when no transaction or
+        cursor was in progress on it."""
+        async with self._lock:
+            await self._ensure_connected()
+        return self
+
+    async def _ensure_connected(self) -> None:
+        # Called with ``self._lock`` held.
+        if (
+            self._writer is not None
+            and self._session is None
+            and self._reader is not None
+            and self._reader.at_eof()
+        ):
+            # Closed while idle (--idle-timeout, a server restart) and nothing
+            # sent yet: reconnect instead of failing with "maybe published".
+            self._drop_transport()
         if self._writer is not None:
-            return self
+            return
+        if self._session is not None:
+            raise EliteSQLError(
+                EliteSQLError.IO,
+                f"connection to the sidecar was lost during a {self._session}; "
+                "its outcome on the server is unknown",
+            )
         if self._socket_path is not None:
             coro = asyncio.open_unix_connection(self._socket_path, limit=16 * 1024 * 1024)
         else:
             coro = asyncio.open_connection(self._host, self._port, limit=16 * 1024 * 1024)
         try:
             self._reader, self._writer = await asyncio.wait_for(coro, timeout=self._timeout)
-        except OSError as exc:
+        except (OSError, asyncio.TimeoutError) as exc:
             raise EliteSQLError(EliteSQLError.IO, f"cannot connect to sidecar: {exc}") from exc
         if self._socket_path is None and self._token is not None:
-            await self._call({"op": "auth", "token": self._token})
-        return self
+            # Straight to the wire: the caller already holds the lock.
+            await self._roundtrip({"op": "auth", "token": self._token})
 
     async def __aenter__(self) -> "AsyncSidecarClient":
         return await self.connect()
@@ -278,14 +344,20 @@ class AsyncSidecarClient:
 
     async def close(self) -> None:
         writer = self._writer
-        self._writer = None
-        self._reader = None
+        self._drop_transport()
         if writer is not None:
-            writer.close()
             try:
                 await writer.wait_closed()
             except OSError:
                 pass
+
+    def _drop_transport(self) -> None:
+        """Close at once, without awaiting: safe inside a cancelled task."""
+        writer = self._writer
+        self._writer = None
+        self._reader = None
+        if writer is not None:
+            writer.close()
 
     async def _call(self, request: dict[str, Any], _locked: bool = True) -> Any:
         if _locked:
@@ -294,25 +366,76 @@ class AsyncSidecarClient:
         return await self._exchange(request)
 
     async def _exchange(self, request: dict[str, Any]) -> Any:
-        if self._writer is None or self._reader is None:
-            await self.connect()
+        # Called with ``self._lock`` held.
+        await self._ensure_connected()
+        return await self._roundtrip(request)
+
+    async def _pending_refusal(self) -> Optional[EliteSQLError]:
+        """After a failed write: the server's id-less error line, if one is
+        already buffered."""
+        if self._reader is None:
+            return None
+        try:
+            line = await asyncio.wait_for(self._reader.readline(), timeout=0.5)
+            response = json.loads(line) if line else None
+        except (OSError, ValueError, asyncio.TimeoutError):
+            return None
+        if isinstance(response, dict) and "id" not in response and not response.get("ok"):
+            return EliteSQLError(
+                int(response.get("code", EliteSQLError.IO)),
+                str(response.get("error", "sidecar refused the connection")),
+            )
+        return None
+
+    async def _roundtrip(self, request: dict[str, Any]) -> Any:
         assert self._writer is not None and self._reader is not None
         self._next_id += 1
         req_id = self._next_id
         payload = (json.dumps({"id": req_id, **request}, separators=(",", ":")) + "\n").encode()
         try:
-            self._writer.write(payload)
-            await asyncio.wait_for(self._writer.drain(), timeout=self._timeout)
+            try:
+                self._writer.write(payload)
+                await asyncio.wait_for(self._writer.drain(), timeout=self._timeout)
+            except OSError as exc:
+                # A server that refused this connection ("too many
+                # connections") wrote why and closed; report that reason,
+                # already buffered, rather than a bare I/O error.
+                refusal = (
+                    None
+                    if isinstance(exc, asyncio.TimeoutError)
+                    else await self._pending_refusal()
+                )
+                self._drop_transport()
+                if refusal is not None:
+                    raise refusal from exc
+                raise EliteSQLError(EliteSQLError.IO, f"sidecar I/O error: {exc}") from exc
             line = await asyncio.wait_for(self._reader.readline(), timeout=self._timeout)
+        except EliteSQLError:
+            raise
         except (OSError, asyncio.TimeoutError) as exc:
-            await self.close()
+            self._drop_transport()
             raise EliteSQLError(EliteSQLError.IO, f"sidecar I/O error: {exc}") from exc
+        except BaseException:
+            # Cancelled (a FastAPI client disconnected, a timeout around the
+            # call) between sending and reading: the response is still in
+            # flight and would be read as the answer to the next request.
+            # Drop the connection; the next call opens a fresh one.
+            self._drop_transport()
+            raise
         if not line:
-            await self.close()
+            self._drop_transport()
             raise EliteSQLError(EliteSQLError.IO, "sidecar closed connection")
         response = json.loads(line)
+        if "id" not in response and not response.get("ok"):
+            # A message from the server about the connection itself (for
+            # example "too many connections"), not an answer to a request.
+            self._drop_transport()
+            raise EliteSQLError(
+                int(response.get("code", EliteSQLError.IO)),
+                str(response.get("error", "sidecar refused the connection")),
+            )
         if response.get("id") != req_id:
-            await self.close()
+            self._drop_transport()
             raise EliteSQLError(
                 EliteSQLError.IO,
                 f"sidecar protocol desynchronized (expected id {req_id}, got {response.get('id')})",
@@ -326,6 +449,10 @@ class AsyncSidecarClient:
 
     async def ping(self) -> bool:
         return bool(await self._call({"op": "ping"}))
+
+    async def health(self) -> dict[str, Any]:
+        """See ``SidecarClient.health()``."""
+        return dict(await self._call({"op": "health"}))
 
     async def query(self, sql: str, params: Any = None) -> Any:
         req: dict[str, Any] = {"op": "query", "sql": sql}
@@ -489,8 +616,10 @@ class AsyncSidecarQueryCursor:
             res = await self._client._call(req, _locked=False)
             self.columns = list(res.get("columns", []))
             self._open = True
+            self._client._session = "cursor"
             return self
-        except Exception:
+        except BaseException:
+            # Includes cancellation: the lock must never stay held.
             self._client._lock.release()
             raise
 
@@ -502,10 +631,11 @@ class AsyncSidecarQueryCursor:
             return
         self._open = False
         try:
-            if not self._done:
+            if not self._done and self._client._writer is not None:
                 await self._client._call({"op": "query_close"}, _locked=False)
         finally:
             self._done = True
+            self._client._session = None
             self._client._lock.release()
 
     def __aiter__(self) -> AsyncIterator[list[Any]]:
@@ -536,16 +666,32 @@ class AsyncSidecarTransaction:
     def __init__(self, client: AsyncSidecarClient):
         self._client = client
         self._active = False
+        # The server already rolled this transaction back (code 21).
+        self._expired = False
 
     async def __aenter__(self) -> "AsyncSidecarTransaction":
         await self._client._lock.acquire()
         try:
             await self._client._call({"op": "begin"}, _locked=False)
             self._active = True
+            self._client._session = "transaction"
             return self
-        except Exception:
+        except BaseException:
+            # Includes cancellation: the lock must never stay held.
             self._client._lock.release()
             raise
+
+    async def _txn_call(self, request: dict[str, Any]) -> Any:
+        try:
+            return await self._client._call(request, _locked=False)
+        except EliteSQLError as error:
+            if error.code == EliteSQLError.TRANSACTION_EXPIRED:
+                self._expired = True
+            raise
+
+    def _finish(self) -> None:
+        self._client._session = None
+        self._client._lock.release()
 
     async def __aexit__(self, exc_type: Any, _exc: Any, _tb: Any) -> None:
         if not self._active:
@@ -559,61 +705,57 @@ class AsyncSidecarTransaction:
         req: dict[str, Any] = {"op": "query_in_txn", "sql": sql}
         if params is not None:
             req["params"] = _encode_params(params)
-        return _decode_result(await self._client._call(req, _locked=False))
+        return _decode_result(await self._txn_call(req))
 
     async def insert(self, table: str, record: dict[str, Any]) -> dict[str, Any]:
-        res = await self._client._call(
+        res = await self._txn_call(
             {
                 "op": "txn_insert",
                 "table": table,
                 "record": {k: _encode_param(v) for k, v in record.items()},
             },
-            _locked=False,
         )
         if "record" in res:
             res["record"] = _decode_record(res["record"])
         return res
 
     async def get(self, table: str, id: str) -> Optional[dict[str, Any]]:
-        res = await self._client._call(
-            {"op": "txn_get", "table": table, "id": id}, _locked=False
-        )
+        res = await self._txn_call({"op": "txn_get", "table": table, "id": id})
         rec = res.get("record") if isinstance(res, dict) else res
         return _decode_record(rec) if rec is not None else None
 
     async def update(self, table: str, id: str, patch: dict[str, Any]) -> None:
-        await self._client._call(
+        await self._txn_call(
             {
                 "op": "txn_update",
                 "table": table,
                 "id": id,
                 "patch": {k: _encode_param(v) for k, v in patch.items()},
             },
-            _locked=False,
         )
 
     async def delete(self, table: str, id: str) -> bool:
-        return bool(
-            await self._client._call(
-                {"op": "txn_delete", "table": table, "id": id}, _locked=False
-            )
-        )
+        return bool(await self._txn_call({"op": "txn_delete", "table": table, "id": id}))
 
     async def commit(self) -> int:
         if not self._active:
             raise EliteSQLError(8, "transaction is not active")
         self._active = False
         try:
-            res = await self._client._call({"op": "commit"}, _locked=False)
+            res = await self._txn_call({"op": "commit"})
             return int(res.get("version", 0)) if isinstance(res, dict) else int(res)
         finally:
-            self._client._lock.release()
+            self._finish()
 
     async def rollback(self) -> None:
         if not self._active:
             return
         self._active = False
         try:
-            await self._client._call({"op": "rollback"}, _locked=False)
+            # After code 21 the server has already rolled back; asking again
+            # would answer "no active transaction" and hide the retryable 21.
+            # Without a connection there is nothing left to roll back.
+            if not self._expired and self._client._writer is not None:
+                await self._client._call({"op": "rollback"}, _locked=False)
         finally:
-            self._client._lock.release()
+            self._finish()

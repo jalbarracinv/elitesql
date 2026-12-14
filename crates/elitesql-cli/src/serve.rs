@@ -37,7 +37,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,9 @@ const AUTH_ERROR_CODE: u32 = 20;
 /// it was rolled back and nothing it staged is published. Distinct from the
 /// engine's `InvalidArgument` (8) so a client can retry the whole unit.
 pub(crate) const TXN_EXPIRED_ERROR_CODE: u32 = 21;
+/// The connection limit is reached; nothing was executed, so retrying later
+/// is safe.
+const SERVER_BUSY_ERROR_CODE: u32 = 22;
 const SIDECAR_TXN_TIMEOUT: Duration = Duration::from_secs(30);
 const SIDECAR_AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 const SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -63,6 +66,24 @@ const DEFAULT_CURSOR_ROWS: usize = 512;
 const MAX_CURSOR_ROWS: usize = 4_096;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Connection handlers that panicked since startup (`health` and `stats`).
+/// A panic closes only its own connection; the engine fences writes if it
+/// interrupted an operation holding an engine lock.
+static HANDLER_PANICS: AtomicU64 = AtomicU64::new(0);
+/// Why the server is stopping with a failure (a fenced database with
+/// `--exit-on-fence`). `serve` returns it as an error, so the
+/// process exits non-zero and a supervisor restarts it; reopening the
+/// database re-validates the WAL.
+static FAILURE: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+fn request_failure_shutdown(reason: String) {
+    let mut failure = FAILURE.lock().unwrap_or_else(|poison| poison.into_inner());
+    if failure.is_none() {
+        eprintln!("elitesql serve: stopping: {reason}");
+        *failure = Some(reason);
+    }
+    SHUTDOWN_REQUESTED.store(true, Ordering::Release);
+}
 
 #[cfg(unix)]
 extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
@@ -135,6 +156,18 @@ pub struct ServeOptions {
     pub token: Option<String>,
     /// Upper bound on concurrent connections, since each one costs a thread.
     pub max_connections: usize,
+    /// Stop with a failure as soon as the database fences writes (after a
+    /// failed WAL sync or an internal panic), so a supervisor restarts the
+    /// process and the reopen re-validates the WAL. Without it the server
+    /// keeps answering reads and reports `writable: false` in `health`.
+    pub exit_on_fence: bool,
+    /// Close a connection with no transaction or cursor after this long
+    /// without a request. `None` keeps idle connections open.
+    pub idle_timeout: Option<Duration>,
+    /// How long a transaction or cursor may wait for its next request
+    /// before it is rolled back (the connection stays open and the next
+    /// request is answered with code 21).
+    pub txn_timeout: Duration,
 }
 
 impl Default for ServeOptions {
@@ -144,6 +177,29 @@ impl Default for ServeOptions {
             tcp: None,
             token: None,
             max_connections: 128,
+            exit_on_fence: false,
+            idle_timeout: None,
+            txn_timeout: SIDECAR_TXN_TIMEOUT,
+        }
+    }
+}
+
+/// What one connection needs to know about the server's limits.
+#[derive(Clone, Copy)]
+struct ConnConfig {
+    txn_timeout: Duration,
+    auth_timeout: Duration,
+    idle_timeout: Option<Duration>,
+    exit_on_fence: bool,
+}
+
+impl ConnConfig {
+    fn from_options(options: &ServeOptions) -> Self {
+        ConnConfig {
+            txn_timeout: options.txn_timeout,
+            auth_timeout: SIDECAR_AUTH_TIMEOUT,
+            idle_timeout: options.idle_timeout,
+            exit_on_fence: options.exit_on_fence,
         }
     }
 }
@@ -278,7 +334,15 @@ impl Listener for TcpListener {
             return Ok(None);
         }
         match self.accept() {
-            Ok((stream, _)) => Ok(Some(stream)),
+            Ok((stream, _)) => {
+                // Responses are written whole; Nagle plus delayed ACK would
+                // hold the tail of a large one for tens of milliseconds.
+                let _ = stream.set_nodelay(true);
+                // A peer that vanished (host crash, NAT drop) is eventually
+                // detected instead of holding a slot and its thread forever.
+                set_keepalive(&stream);
+                Ok(Some(stream))
+            }
             Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
             Err(err) if err.kind() == std::io::ErrorKind::Interrupted => Ok(None),
             Err(err) => Err(err),
@@ -286,8 +350,74 @@ impl Listener for TcpListener {
     }
 }
 
+fn set_keepalive(stream: &TcpStream) {
+    #[cfg(unix)]
+    {
+        let on: libc::c_int = 1;
+        // SAFETY: valid socket descriptor and a c_int option value.
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                &on as *const libc::c_int as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
+/// Each connection holds two descriptors (its socket and the duplicate the
+/// reader uses). Make sure the limit allows `max` of them plus the
+/// database's own files, raising the soft limit when the hard one allows;
+/// otherwise lower `max`, because running out of descriptors makes accept
+/// fail for everyone.
+// `rlim_t` is 64-bit here but 32-bit on some targets: keep the conversions.
+#[allow(clippy::useless_conversion)]
+fn descriptor_capped_connections(max: usize) -> usize {
+    const RESERVED: u64 = 256;
+    #[cfg(unix)]
+    {
+        let wanted = (max as u64).saturating_mul(2).saturating_add(RESERVED);
+        let mut limit = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `limit` is a valid out pointer.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } != 0 {
+            return max;
+        }
+        if u64::from(limit.rlim_cur) < wanted {
+            let raised = libc::rlimit {
+                rlim_cur: wanted.min(u64::from(limit.rlim_max)) as libc::rlim_t,
+                rlim_max: limit.rlim_max,
+            };
+            // SAFETY: valid in pointer.
+            if unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raised) } == 0 {
+                limit.rlim_cur = raised.rlim_cur;
+            }
+        }
+        let current = u64::from(limit.rlim_cur);
+        if current < wanted {
+            let capped = (current.saturating_sub(RESERVED) / 2).max(1) as usize;
+            eprintln!(
+                "warning: the descriptor limit ({current}) is too low for {max} connections; \
+                 serving at most {capped}. Raise `ulimit -n` to allow more."
+            );
+            return capped.min(max);
+        }
+        max
+    }
+    #[cfg(not(unix))]
+    max
+}
+
 pub fn serve(db: Db, options: ServeOptions) -> Result<(), String> {
     install_shutdown_handlers();
+    *FAILURE.lock().unwrap_or_else(|poison| poison.into_inner()) = None;
+    HANDLER_PANICS.store(0, Ordering::Release);
+    let mut options = options;
+    options.max_connections = descriptor_capped_connections(options.max_connections.max(1));
     let db = Arc::new(db);
     let live = Arc::new(AtomicUsize::new(0));
     let result = match (&options.socket_path, &options.tcp) {
@@ -297,7 +427,15 @@ pub fn serve(db: Db, options: ServeOptions) -> Result<(), String> {
         (None, None) => Err("serve needs a socket path or --tcp <host:port>".into()),
     };
     drain_and_close(db, &live);
-    result
+    result?;
+    match FAILURE
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .take()
+    {
+        Some(reason) => Err(reason),
+        None => Ok(()),
+    }
 }
 
 fn drain_and_close(db: Arc<Db>, live: &AtomicUsize) {
@@ -395,10 +533,19 @@ fn accept_loop<L: Listener>(
     live: Arc<AtomicUsize>,
 ) {
     let max = options.max_connections.max(1);
+    let config = ConnConfig::from_options(options);
+    let mut last_accept_error: Option<Instant> = None;
     while !shutdown_requested() {
+        // Also with no traffic: background maintenance can fence writes too.
+        if config.exit_on_fence {
+            if let Some(reason) = db.write_fence() {
+                request_failure_shutdown(format!("database writes are fenced: {reason}"));
+                break;
+            }
+        }
         match listener.poll_accept(ACCEPT_POLL_MS) {
             Ok(None) => continue,
-            Ok(Some(mut stream)) => {
+            Ok(Some(stream)) => {
                 // On BSD/macOS an accepted socket may inherit O_NONBLOCK from
                 // the non-blocking listener; switch back to blocking I/O.
                 if stream.set_nonblocking(false).is_err() {
@@ -407,40 +554,123 @@ fn accept_loop<L: Listener>(
                 // Each connection costs a thread, so an unbounded accept loop
                 // would let anyone who can reach the port exhaust the process.
                 if live.load(Ordering::Relaxed) >= max {
-                    let refusal = json!({
-                        "ok": false,
-                        "code": AUTH_ERROR_CODE,
-                        "error": format!("too many connections (limit {max})"),
-                    });
-                    let _ = writeln!(stream, "{refusal}");
-                    let _ = stream.flush();
-                    eprintln!("refused {}: connection limit {max} reached", stream.peer());
-                    // Closing a TCP socket with unread input makes the kernel
-                    // send RST, and a client that already wrote its first
-                    // request would then see "connection reset" instead of
-                    // this refusal. Announce the close and drain what the
-                    // client sent (briefly) before dropping the socket.
-                    let _ = stream.shutdown_write();
-                    let _ = stream.set_timeouts(Some(Duration::from_millis(200)));
-                    let mut sink = [0u8; 4096];
-                    while matches!(stream.read(&mut sink), Ok(n) if n > 0) {}
+                    refuse_busy(stream, &format!("too many connections (limit {max})"));
                     continue;
                 }
-                live.fetch_add(1, Ordering::Relaxed);
+                let slot = LiveSlot::take(&live);
                 let db = db.clone();
                 let auth = auth.clone();
-                let live = live.clone();
-                std::thread::spawn(move || {
-                    handle_connection(db, stream, auth);
-                    live.fetch_sub(1, Ordering::Release);
-                });
+                let spawned = std::thread::Builder::new()
+                    .name("elitesql-conn".into())
+                    .spawn(move || {
+                        let _slot = slot;
+                        let outcome =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                                handle_connection_with(db.clone(), stream, auth, config)
+                            }));
+                        if let Err(panic) = outcome {
+                            contain_handler_panic(&db, config, panic.as_ref());
+                        }
+                    });
+                if let Err(error) = spawned {
+                    // The closure (and its slot and stream) were dropped.
+                    eprintln!("cannot start a connection thread: {error}");
+                }
             }
-            Err(e) => eprintln!("accept error: {e}"),
+            Err(error) => {
+                // EMFILE/ENFILE leave the pending connection queued, so the
+                // listener stays readable: back off instead of spinning, and
+                // log at most once a second.
+                if last_accept_error.is_none_or(|at| at.elapsed() >= Duration::from_secs(1)) {
+                    eprintln!("accept error: {error}");
+                    last_accept_error = Some(Instant::now());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
     eprintln!("elitesql serve: shutdown requested, draining connections");
 }
 
+/// A panicking handler loses only its own connection (its stream, and any
+/// transaction or cursor it held, were dropped while unwinding). The engine
+/// fences writes when the panic interrupted an operation holding one of its
+/// locks; `--exit-on-fence` then stops the server so a supervisor reopens it.
+fn contain_handler_panic(db: &Db, config: ConnConfig, panic: &(dyn std::any::Any + Send)) {
+    let message = panic
+        .downcast_ref::<&str>()
+        .map(|m| (*m).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "non-string panic payload".into());
+    let total = HANDLER_PANICS.fetch_add(1, Ordering::AcqRel) + 1;
+    let fence = db.write_fence();
+    eprintln!(
+        "elitesql serve: a connection handler panicked ({total} since start), \
+         closing that connection: {message}{}",
+        match &fence {
+            Some(reason) => format!("; database writes are fenced: {reason}"),
+            None => String::new(),
+        }
+    );
+    if config.exit_on_fence {
+        if let Some(reason) = fence {
+            request_failure_shutdown(format!("database writes are fenced: {reason}"));
+        }
+    }
+}
+
+/// Counts one live connection for as long as it is held, even if its
+/// handler panics.
+struct LiveSlot(Arc<AtomicUsize>);
+
+impl LiveSlot {
+    fn take(live: &Arc<AtomicUsize>) -> Self {
+        live.fetch_add(1, Ordering::AcqRel);
+        LiveSlot(live.clone())
+    }
+}
+
+impl Drop for LiveSlot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+const REFUSAL_DRAIN: Duration = Duration::from_millis(200);
+
+/// Tells a client the server is busy, without an `id`: it is not an answer
+/// to any request. Runs on the accept thread, so its total time is bounded.
+fn refuse_busy<S: Stream>(mut stream: S, message: &str) {
+    let refusal = json!({
+        "ok": false,
+        "code": SERVER_BUSY_ERROR_CODE,
+        "error": message,
+    });
+    let _ = stream.set_timeouts(Some(REFUSAL_DRAIN));
+    let _ = writeln!(stream, "{refusal}");
+    let _ = stream.flush();
+    eprintln!("refused {}: {message}", stream.peer());
+    // Closing a TCP socket with unread input makes the kernel send RST, and a
+    // client that already wrote its first request would then see "connection
+    // reset" instead of this refusal. Announce the close and drain what the
+    // client sent, for a bounded total time (a client trickling bytes must
+    // not hold the accept loop).
+    let _ = stream.shutdown_write();
+    let deadline = Instant::now() + REFUSAL_DRAIN;
+    let mut sink = [0u8; 4096];
+    while Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() || stream.set_timeouts(Some(remaining)).is_err() {
+            break;
+        }
+        match stream.read(&mut sink) {
+            Ok(n) if n > 0 => {}
+            _ => break,
+        }
+    }
+}
+
+#[cfg(test)]
 fn handle_connection<S: Stream>(db: Arc<Db>, stream: S, auth: Auth) {
     handle_connection_with_timeouts(db, stream, auth, SIDECAR_TXN_TIMEOUT, SIDECAR_AUTH_TIMEOUT)
 }
@@ -455,13 +685,62 @@ fn handle_connection_with_timeout<S: Stream>(
     handle_connection_with_timeouts(db, stream, auth, idle_timeout, SIDECAR_AUTH_TIMEOUT)
 }
 
+#[cfg(test)]
 fn handle_connection_with_timeouts<S: Stream>(
     db: Arc<Db>,
     stream: S,
     auth: Auth,
-    idle_timeout: Duration,
+    txn_timeout: Duration,
     auth_timeout: Duration,
 ) {
+    handle_connection_with(
+        db,
+        stream,
+        auth,
+        ConnConfig {
+            txn_timeout,
+            auth_timeout,
+            idle_timeout: None,
+            exit_on_fence: false,
+        },
+    )
+}
+
+/// The ops that belong to an open transaction or cursor: after the server
+/// rolled one back for inactivity, the next of these is answered with 21.
+fn is_session_op(op: &str) -> bool {
+    matches!(
+        op,
+        "query_in_txn"
+            | "txn_insert"
+            | "txn_get"
+            | "txn_update"
+            | "txn_delete"
+            | "commit"
+            | "rollback"
+            | "query_next"
+            | "query_close"
+    )
+}
+
+fn expired_response(line: &str, what: &str) -> J {
+    let id = serde_json::from_str::<J>(line)
+        .ok()
+        .and_then(|request| request.get("id").cloned());
+    let mut response = json!({
+        "ok": false,
+        "code": TXN_EXPIRED_ERROR_CODE,
+        "error": format!("the {what} waited too long for its next request and was rolled back; nothing it staged was published"),
+    });
+    if let (Some(id), Some(object)) = (id, response.as_object_mut()) {
+        object.insert("id".into(), id);
+    }
+    response
+}
+
+fn handle_connection_with<S: Stream>(db: Arc<Db>, stream: S, auth: Auth, config: ConnConfig) {
+    let idle_timeout = config.txn_timeout;
+    let auth_timeout = config.auth_timeout;
     if stream.set_timeouts(None).is_err() {
         return;
     }
@@ -480,11 +759,19 @@ fn handle_connection_with_timeouts<S: Stream>(
     // `setsockopt` calls that were about as costly as decoding the rows).
     let mut read_timeout: Option<Option<Duration>> = Some(None);
     let mut write_timeout: Option<Option<Duration>> = Some(None);
+    // Set when an idle transaction or cursor was rolled back: the next
+    // request that belongs to it is answered with code 21.
+    let mut expired: Option<&'static str> = None;
     loop {
         if shutdown_requested() && txn.is_none() && cursor.is_none() {
             return;
         }
-        let active_timeout = (txn.is_some() || cursor.is_some()).then_some(idle_timeout);
+        let in_session = txn.is_some() || cursor.is_some();
+        let active_timeout = if in_session {
+            Some(idle_timeout)
+        } else {
+            config.idle_timeout.filter(|_| authenticated)
+        };
         let wanted = Some(match active_timeout {
             Some(limit) => limit.min(SHUTDOWN_POLL_INTERVAL),
             None => SHUTDOWN_POLL_INTERVAL,
@@ -504,7 +791,19 @@ fn handle_connection_with_timeouts<S: Stream>(
         }
         let (read, line) = match read_request_line(&mut reader, deadline, txn_deadline) {
             Ok(read) => read,
-            Err(_) => return, // timeout/disconnect rolls back `txn` by drop
+            Err(error) if error.kind() == std::io::ErrorKind::TimedOut && in_session => {
+                // Roll back by drop and keep the connection: closing it made
+                // the client lose its connection and hid the retryable 21.
+                expired = Some(if txn.is_some() {
+                    "transaction"
+                } else {
+                    "cursor"
+                });
+                cursor.take();
+                txn.take();
+                continue;
+            }
+            Err(_) => return, // idle/disconnect; a transaction rolls back by drop
         };
         if read == 0 {
             return;
@@ -522,8 +821,21 @@ fn handle_connection_with_timeouts<S: Stream>(
         if line.trim().is_empty() {
             continue;
         }
-        let response =
-            dispatch_with_txn(&db, &line, &auth, &mut authenticated, &mut txn, &mut cursor);
+        let response = match expired.take() {
+            Some(what)
+                if serde_json::from_str::<J>(&line)
+                    .ok()
+                    .is_some_and(|request| {
+                        request
+                            .get("op")
+                            .and_then(|op| op.as_str())
+                            .is_some_and(is_session_op)
+                    }) =>
+            {
+                expired_response(&line, what)
+            }
+            _ => dispatch_with_txn(&db, &line, &auth, &mut authenticated, &mut txn, &mut cursor),
+        };
         if authenticated && write_timeout != Some(Some(idle_timeout)) {
             if writer
                 .get_ref()
@@ -534,12 +846,17 @@ fn handle_connection_with_timeouts<S: Stream>(
             }
             write_timeout = Some(Some(idle_timeout));
         }
-        let response = bounded_response_bytes(&response);
-        if writer.write_all(&response).is_err()
-            || writer.write_all(b"\n").is_err()
-            || writer.flush().is_err()
-        {
+        let mut response = bounded_response_bytes(&response);
+        // One write: a separate newline segment would wait for the peer's
+        // delayed ACK under Nagle.
+        response.push(b'\n');
+        if writer.write_all(&response).is_err() || writer.flush().is_err() {
             return;
+        }
+        if config.exit_on_fence {
+            if let Some(reason) = db.write_fence() {
+                request_failure_shutdown(format!("database writes are fenced: {reason}"));
+            }
         }
     }
 }
@@ -671,6 +988,21 @@ fn rows_to_json(rows: &[Vec<Value>]) -> Vec<Vec<J>> {
 /// absolute deadline. Recomputing the socket timeout after every buffered
 /// chunk prevents a peer from keeping an unauthenticated slot alive by
 /// sending one byte just before each ordinary read timeout.
+/// A deadline that passes with nothing read is a plain timeout: the caller
+/// expires the transaction and keeps the connection. Mid-line, the rest of
+/// that line would later be parsed as a request of its own, so the error
+/// then ends the connection instead.
+fn partial_line_or(bytes: &[u8], idle: &str) -> std::io::Error {
+    if bytes.is_empty() {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, idle.to_owned())
+    } else {
+        std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            "request line not completed before the deadline",
+        )
+    }
+}
+
 fn read_request_line<S: Stream>(
     reader: &mut BufReader<S>,
     deadline: Option<Instant>,
@@ -702,10 +1034,7 @@ fn read_request_line<S: Stream>(
             {
                 if let Some(limit) = txn_deadline {
                     if Instant::now() >= limit {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::TimedOut,
-                            "transaction idle timeout expired",
-                        ));
+                        return Err(partial_line_or(&bytes, "transaction idle timeout expired"));
                     }
                 }
                 if shutdown_requested() && bytes.is_empty() {
@@ -727,6 +1056,11 @@ fn read_request_line<S: Stream>(
         let consumed = wanted.min(capacity);
         bytes.extend_from_slice(&available[..consumed]);
         reader.consume(consumed);
+        // A peer trickling a line byte by byte never hits a read timeout;
+        // hold it to the same deadline as an idle one.
+        if txn_deadline.is_some_and(|limit| Instant::now() >= limit) && through_newline.is_none() {
+            return Err(partial_line_or(&bytes, "transaction idle timeout expired"));
+        }
         if through_newline.is_some_and(|wanted| consumed == wanted)
             || bytes.len() > MAX_REQUEST_BYTES as usize
         {
@@ -838,6 +1172,20 @@ fn handle_request<'db>(
     }
     let mut execute = || match op {
         "ping" => Ok(json!("pong")),
+        // For supervisors: `ping` only proves the process answers. A fenced
+        // database still answers reads but refuses every write until reopen.
+        "health" => {
+            let fence = db.write_fence();
+            Ok(json!({
+                "writable": fence.is_none(),
+                "fenced": fence,
+                "last_maintenance_error": db.last_maintenance_error(),
+                "handler_panics": HANDLER_PANICS.load(Ordering::Acquire),
+                "version": env!("CARGO_PKG_VERSION"),
+            }))
+        }
+        #[cfg(feature = "fault-injection")]
+        "__test_panic" => panic!("injected sidecar handler panic"),
         // Engine counters since open: commit-phase timings (microseconds) and
         // query-memory admission, for load tests and operators.
         "stats" => Ok(stats_json(db)),
@@ -1042,7 +1390,14 @@ fn stats_json(db: &Db) -> J {
     let m = db.maintenance_stats();
     let q = db.global_memory_stats();
     let us = |d: std::time::Duration| d.as_micros() as u64;
+    let fence = db.write_fence();
     json!({
+        "writable": fence.is_none(),
+        "fenced": fence,
+        "checkpoint_failures": m.checkpoint_failures,
+        "maintenance_panics": m.maintenance_panics,
+        "handler_panics": HANDLER_PANICS.load(Ordering::Acquire),
+        "blob_gc_aborted": m.blob_gc_aborted,
         "commits": m.commits,
         "commit_time_us": us(m.commit_time),
         "commit_lock_wait_us": us(m.commit_lock_wait_time),
@@ -1411,8 +1766,17 @@ mod tests {
             )["ok"],
             true
         );
-        worker.join().unwrap();
+        std::thread::sleep(Duration::from_millis(200));
+        // Rolled back by the server; the connection stays open and the next
+        // request of the transaction learns why, with the retryable 21.
+        let expired = socket_call(&mut client, &mut responses, json!({"op": "commit"}));
+        assert_eq!(expired["code"], TXN_EXPIRED_ERROR_CODE, "{expired}");
         assert!(db.scan("docs").unwrap().is_empty());
+        let ping = socket_call(&mut client, &mut responses, json!({"op": "ping"}));
+        assert_eq!(ping["result"], "pong");
+        drop(responses);
+        drop(client);
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1443,9 +1807,21 @@ mod tests {
             )["ok"],
             true
         );
-        worker.join().unwrap();
-        assert_eq!(db.global_memory_stats().query_in_use_bytes, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while db.global_memory_stats().query_in_use_bytes != 0 {
+            assert!(Instant::now() < deadline, "idle cursor kept its memory");
+            std::thread::sleep(Duration::from_millis(10));
+        }
         assert!(db.query("SELECT n FROM docs").is_ok());
+        let expired = socket_call(
+            &mut client,
+            &mut reader,
+            json!({"op":"query_next","max_rows":1}),
+        );
+        assert_eq!(expired["code"], TXN_EXPIRED_ERROR_CODE, "{expired}");
+        drop(reader);
+        drop(client);
+        worker.join().unwrap();
     }
 
     #[test]

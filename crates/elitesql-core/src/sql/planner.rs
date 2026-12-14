@@ -8,6 +8,9 @@ pub(super) enum TableDriver {
     /// The predicate cannot match any row, so nothing is read at all.
     Empty,
     Id(String),
+    /// `id IN (...)`: point lookups of these physical ids, sorted and
+    /// distinct so batches resume by id like a scan.
+    IdSet(Vec<String>),
     Equality(String, Value),
     Scan,
 }
@@ -156,6 +159,22 @@ pub(super) fn table_driver_at(
 ) -> (TableDriver, Option<usize>) {
     let mut best: Option<(usize, TableDriver, usize)> = None;
     for (position, predicate) in predicates.iter().enumerate() {
+        if let RExpr::InList {
+            col: (index, column),
+            list,
+            negated: false,
+        } = predicate
+        {
+            if *index == ti && column == ID_COLUMN && best.is_none() {
+                if let Some(ids) = physical_ids(table, list) {
+                    if ids.is_empty() {
+                        return (TableDriver::Empty, Some(position));
+                    }
+                    best = Some((0, TableDriver::IdSet(ids), position));
+                }
+            }
+            continue;
+        }
         let RExpr::Cmp {
             left,
             op: CmpOp::Eq,
@@ -228,6 +247,40 @@ pub(super) fn table_driver_at(
         .unwrap_or((TableDriver::Scan, None))
 }
 
+/// The physical ids an `id IN (...)` list can match, sorted and distinct, or
+/// `None` when the lookups would not match exactly what evaluating the
+/// predicate row by row matches: the table's `id` is not its physical key,
+/// or a value has another type (`5.0` equals identity 5 under comparison;
+/// an incomparable value is an error there). Those lists take the scan.
+/// NULL never matches, nor does a non-positive identity, so both drop out.
+fn physical_ids(table: &TableCtx, list: &[Value]) -> Option<Vec<String>> {
+    let mut ids = Vec::with_capacity(list.len());
+    if table.schema.has_implicit_id() {
+        for value in list {
+            match value {
+                Value::Text(id) => ids.push(id.clone()),
+                Value::Null => {}
+                _ => return None,
+            }
+        }
+    } else if table.schema.keyed_by_identity() {
+        for value in list {
+            match value {
+                Value::Int64(identity) if *identity >= 1 => {
+                    ids.push(crate::db::identity_key(*identity))
+                }
+                Value::Int64(_) | Value::Null => {}
+                _ => return None,
+            }
+        }
+    } else {
+        return None;
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
 /// True when the access path can return at most one row: a physical-id
 /// lookup, or an equality on a column with a unique index. Callers then fetch
 /// a single row and stop, instead of asking for a whole batch and issuing a
@@ -235,6 +288,7 @@ pub(super) fn table_driver_at(
 pub(super) fn driver_yields_at_most_one_row(table: &TableCtx, driver: &TableDriver) -> bool {
     match driver {
         TableDriver::Empty | TableDriver::Id(_) => true,
+        TableDriver::IdSet(ids) => ids.len() <= 1,
         TableDriver::Equality(column, _) => table
             .schema
             .indexes
@@ -345,15 +399,21 @@ pub(super) fn explain_expr(tables: &[TableCtx], aggs: &[String], expr: &RExpr) -
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        RExpr::And(a, b) => format!(
-            "({} AND {})",
-            explain_expr(tables, aggs, a),
-            explain_expr(tables, aggs, b)
+        RExpr::And(terms) => format!(
+            "({})",
+            terms
+                .iter()
+                .map(|term| explain_expr(tables, aggs, term))
+                .collect::<Vec<_>>()
+                .join(" AND ")
         ),
-        RExpr::Or(a, b) => format!(
-            "({} OR {})",
-            explain_expr(tables, aggs, a),
-            explain_expr(tables, aggs, b)
+        RExpr::Or(terms) => format!(
+            "({})",
+            terms
+                .iter()
+                .map(|term| explain_expr(tables, aggs, term))
+                .collect::<Vec<_>>()
+                .join(" OR ")
         ),
         RExpr::Not(inner) => format!("NOT {}", explain_expr(tables, aggs, inner)),
     }
@@ -411,6 +471,7 @@ fn explain_access(
             format!("NO ACCESS {label}  (equality on NULL matches no row)")
         }
         TableDriver::Id(id) => format!("POINT LOOKUP {label}.id = '{id}'"),
+        TableDriver::IdSet(ids) => format!("POINT LOOKUPS {label}.id IN ({} ids)", ids.len()),
         TableDriver::Equality(column, value) if has_secondary_index(table, &column) => {
             format!("INDEX LOOKUP {label}.{column} = {}", explain_value(&value))
         }

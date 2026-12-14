@@ -11,6 +11,9 @@ from pathlib import Path
 PYTHON_BINDING = Path(__file__).resolve().parents[1]
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(PYTHON_BINDING))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _support import require  # noqa: E402
 
 from elitesql import EliteSQL, EliteSQLError, SidecarQueryCursor, _encode_params  # noqa: E402
 
@@ -145,6 +148,7 @@ class SidecarRequestIdTests(unittest.TestCase):
 
         client._file = Pipe()
         client._sock = _socket.socket()
+        self.addCleanup(client._sock.close)
         return client, sent
 
     def test_every_request_carries_an_id_the_response_must_echo(self):
@@ -153,6 +157,18 @@ class SidecarRequestIdTests(unittest.TestCase):
         client, sent = self._client_over([b'{"ok":true,"id":1,"result":"pong"}\n'])
         self.assertEqual(client.ping(), True)
         self.assertEqual(json.loads(sent[0])["id"], 1)
+
+    def _reconnects_to(self, client, responses):
+        """Make the client's next reconnect open a fresh fake stream."""
+        opened = []
+
+        def fake_connect():
+            fresh, _ = self._client_over(responses)
+            client._file, client._sock = fresh._file, fresh._sock
+            opened.append(True)
+
+        client._connect = fake_connect
+        return opened
 
     def test_a_late_or_foreign_response_closes_the_connection(self):
         client, _ = self._client_over([
@@ -163,11 +179,24 @@ class SidecarRequestIdTests(unittest.TestCase):
             client.ping()
         self.assertEqual(raised.exception.code, EliteSQLError.IO)
         self.assertTrue(raised.exception.maybe_published)
-        # The stream position is unknown: nothing else may use this connection.
-        with self.assertRaises(EliteSQLError):
-            client.ping()
+        # The stream position is unknown: the old connection is never read
+        # again. The next call opens a new one instead.
+        opened = self._reconnects_to(client, [b'{"ok":true,"id":2,"result":"pong"}\n'])
+        self.assertTrue(client.ping())
+        self.assertEqual(opened, [True])
 
-    def test_timeout_marks_the_connection_unusable(self):
+    def test_a_failing_flush_on_close_still_closes_the_socket(self):
+        client, _ = self._client_over([])
+
+        class DeadFile:
+            def close(self):
+                raise BrokenPipeError("unsent request on a dead connection")
+
+        client._file = DeadFile()
+        client._break("server closed the connection")
+        self.assertEqual(client._sock.fileno(), -1, "socket left open")
+
+    def test_timeout_drops_the_connection_and_the_next_call_reconnects(self):
         import socket as _socket
 
         client, _ = self._client_over([_socket.timeout(), b'{"ok":true,"id":2,"result":"pong"}\n'])
@@ -175,8 +204,56 @@ class SidecarRequestIdTests(unittest.TestCase):
             client.ping()
         self.assertEqual(raised.exception.code, EliteSQLError.IO)
         self.assertIn("verify before retrying", str(raised.exception))
+        opened = self._reconnects_to(client, [b'{"ok":true,"id":2,"result":"pong"}\n'])
+        self.assertTrue(client.ping())
+        self.assertEqual(opened, [True])
+
+    def test_a_connection_lost_inside_a_transaction_is_not_replaced(self):
+        import socket as _socket
+
+        client, _ = self._client_over([
+            b'{"ok":true,"id":1,"result":true}\n',
+            _socket.timeout(),
+        ])
+        tx = client.transaction()
         with self.assertRaises(EliteSQLError):
-            client.ping()
+            tx.query("INSERT INTO t (n) VALUES (1)")
+        opened = self._reconnects_to(client, [b'{"ok":true,"id":3,"result":"pong"}\n'])
+        # Still inside the transaction: its outcome is unknown, no silent
+        # replacement connection.
+        with self.assertRaises(EliteSQLError) as raised:
+            tx.query("INSERT INTO t (n) VALUES (2)")
+        self.assertEqual(raised.exception.code, EliteSQLError.IO)
+        self.assertEqual(opened, [])
+        tx.rollback()
+        self.assertFalse(client._lock.locked())
+        self.assertTrue(client.ping())
+        self.assertEqual(opened, [True])
+
+    def test_rollback_after_an_expired_transaction_keeps_the_21(self):
+        client, sent = self._client_over([
+            b'{"ok":true,"id":1,"result":true}\n',
+            b'{"ok":false,"id":2,"code":21,"error":"expired"}\n',
+        ])
+        with self.assertRaises(EliteSQLError) as raised:
+            with client.transaction() as tx:
+                tx.query("INSERT INTO t (n) VALUES (1)")
+        self.assertEqual(raised.exception.code, EliteSQLError.TRANSACTION_EXPIRED)
+        self.assertTrue(raised.exception.retry_safe)
+        self.assertEqual(len(sent), 2, "no rollback request after code 21")
+        self.assertFalse(client._lock.locked())
+
+    def test_run_transaction_retries_an_expired_transaction(self):
+        client, _ = self._client_over([
+            b'{"ok":true,"id":1,"result":true}\n',
+            b'{"ok":false,"id":2,"code":21,"error":"expired"}\n',
+            b'{"ok":true,"id":3,"result":true}\n',
+            b'{"ok":true,"id":4,"result":{"affected":1}}\n',
+            b'{"ok":true,"id":5,"result":7}\n',
+        ])
+        result = client.run_transaction(lambda tx: tx.query("UPDATE t SET n = 1"))
+        self.assertEqual(result, {"affected": 1})
+        self.assertEqual(client._session, None)
 
     def test_retry_classification(self):
         self.assertTrue(EliteSQLError(9, "x").retry_safe)
@@ -186,8 +263,10 @@ class SidecarRequestIdTests(unittest.TestCase):
         self.assertFalse(EliteSQLError(11, "x").maybe_published)
 
 
-@unittest.skipUnless(LIB_PATH.is_file(), f"build {LIB_PATH} first")
 class EmbeddedParameterTests(unittest.TestCase):
+    def setUp(self):
+        require(self, LIB_PATH.is_file(), f"build {LIB_PATH} first")
+
     def test_full_int64_range_and_identity_metadata_roundtrip(self):
         with tempfile.TemporaryDirectory() as directory:
             with EliteSQL(Path(directory) / "integers.esql", lib_path=str(LIB_PATH)) as db:
@@ -285,3 +364,26 @@ class EmbeddedParameterTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class LibraryVersionTests(unittest.TestCase):
+    def test_a_library_of_another_version_is_refused(self):
+        import elitesql
+
+        require(self, LIB_PATH.is_file(), f"build {LIB_PATH} first")
+        original = elitesql.__version__
+        elitesql.__version__ = "0.0.1"
+        try:
+            with self.assertRaises(EliteSQLError) as raised:
+                elitesql._load_lib(str(LIB_PATH))
+            self.assertIn("version mismatch", str(raised.exception))
+        finally:
+            elitesql.__version__ = original
+        self.assertIsNotNone(elitesql._load_lib(str(LIB_PATH)))
+
+    def test_versions_agree(self):
+        import elitesql
+
+        require(self, LIB_PATH.is_file(), f"build {LIB_PATH} first")
+        lib = elitesql._load_lib(str(LIB_PATH))
+        self.assertEqual(elitesql._pep440(lib.elitesql_version().decode()), elitesql.__version__)

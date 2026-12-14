@@ -40,17 +40,15 @@ pub(crate) fn bytes_as_i8(bytes: &[u8]) -> &[i8] {
 pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
     let (a, b) = common(a, b);
     let mut acc = [0.0f32; LANES];
-    let mut chunks_a = a.chunks_exact(LANES);
-    let mut chunks_b = b.chunks_exact(LANES);
-    for (x, y) in (&mut chunks_a).zip(&mut chunks_b) {
-        let x: &[f32; LANES] = x.try_into().expect("exact chunk");
-        let y: &[f32; LANES] = y.try_into().expect("exact chunk");
+    let (chunks_a, tail_a) = a.as_chunks::<LANES>();
+    let (chunks_b, tail_b) = b.as_chunks::<LANES>();
+    for (x, y) in chunks_a.iter().zip(chunks_b) {
         for lane in 0..LANES {
             acc[lane] += x[lane] * y[lane];
         }
     }
     let mut tail = 0.0f32;
-    for (x, y) in chunks_a.remainder().iter().zip(chunks_b.remainder()) {
+    for (x, y) in tail_a.iter().zip(tail_b) {
         tail += x * y;
     }
     fold(acc) + tail
@@ -61,18 +59,16 @@ pub(crate) fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
 pub(crate) fn l2_squared_f32(a: &[f32], b: &[f32]) -> f32 {
     let (a, b) = common(a, b);
     let mut acc = [0.0f32; LANES];
-    let mut chunks_a = a.chunks_exact(LANES);
-    let mut chunks_b = b.chunks_exact(LANES);
-    for (x, y) in (&mut chunks_a).zip(&mut chunks_b) {
-        let x: &[f32; LANES] = x.try_into().expect("exact chunk");
-        let y: &[f32; LANES] = y.try_into().expect("exact chunk");
+    let (chunks_a, tail_a) = a.as_chunks::<LANES>();
+    let (chunks_b, tail_b) = b.as_chunks::<LANES>();
+    for (x, y) in chunks_a.iter().zip(chunks_b) {
         for lane in 0..LANES {
             let delta = x[lane] - y[lane];
             acc[lane] += delta * delta;
         }
     }
     let mut tail = 0.0f32;
-    for (x, y) in chunks_a.remainder().iter().zip(chunks_b.remainder()) {
+    for (x, y) in tail_a.iter().zip(tail_b) {
         let delta = x - y;
         tail += delta * delta;
     }
@@ -85,17 +81,15 @@ pub(crate) fn l2_squared_f32(a: &[f32], b: &[f32]) -> f32 {
 pub(crate) fn dot_f32_i8(a: &[f32], q: &[i8]) -> f32 {
     let (a, q) = common(a, q);
     let mut acc = [0.0f32; LANES];
-    let mut chunks_a = a.chunks_exact(LANES);
-    let mut chunks_q = q.chunks_exact(LANES);
-    for (x, y) in (&mut chunks_a).zip(&mut chunks_q) {
-        let x: &[f32; LANES] = x.try_into().expect("exact chunk");
-        let y: &[i8; LANES] = y.try_into().expect("exact chunk");
+    let (chunks_a, tail_a) = a.as_chunks::<LANES>();
+    let (chunks_q, tail_q) = q.as_chunks::<LANES>();
+    for (x, y) in chunks_a.iter().zip(chunks_q) {
         for lane in 0..LANES {
             acc[lane] += x[lane] * y[lane] as f32;
         }
     }
     let mut tail = 0.0f32;
-    for (x, y) in chunks_a.remainder().iter().zip(chunks_q.remainder()) {
+    for (x, y) in tail_a.iter().zip(tail_q) {
         tail += x * *y as f32;
     }
     fold(acc) + tail
@@ -107,18 +101,16 @@ pub(crate) fn dot_f32_i8(a: &[f32], q: &[i8]) -> f32 {
 pub(crate) fn l2_squared_f32_i8(a: &[f32], q: &[i8], scale: f32) -> f32 {
     let (a, q) = common(a, q);
     let mut acc = [0.0f32; LANES];
-    let mut chunks_a = a.chunks_exact(LANES);
-    let mut chunks_q = q.chunks_exact(LANES);
-    for (x, y) in (&mut chunks_a).zip(&mut chunks_q) {
-        let x: &[f32; LANES] = x.try_into().expect("exact chunk");
-        let y: &[i8; LANES] = y.try_into().expect("exact chunk");
+    let (chunks_a, tail_a) = a.as_chunks::<LANES>();
+    let (chunks_q, tail_q) = q.as_chunks::<LANES>();
+    for (x, y) in chunks_a.iter().zip(chunks_q) {
         for lane in 0..LANES {
             let delta = x[lane] - y[lane] as f32 * scale;
             acc[lane] += delta * delta;
         }
     }
     let mut tail = 0.0f32;
-    for (x, y) in chunks_a.remainder().iter().zip(chunks_q.remainder()) {
+    for (x, y) in tail_a.iter().zip(tail_q) {
         let delta = x - *y as f32 * scale;
         tail += delta * delta;
     }
@@ -131,18 +123,16 @@ pub(crate) fn l2_squared_f32_i8(a: &[f32], q: &[i8], scale: f32) -> f32 {
 pub(crate) fn l2_squared_i8_scaled(a: &[i8], scale_a: f32, b: &[i8], scale_b: f32) -> f32 {
     let (a, b) = common(a, b);
     let mut acc = [0.0f32; LANES];
-    let mut chunks_a = a.chunks_exact(LANES);
-    let mut chunks_b = b.chunks_exact(LANES);
-    for (x, y) in (&mut chunks_a).zip(&mut chunks_b) {
-        let x: &[i8; LANES] = x.try_into().expect("exact chunk");
-        let y: &[i8; LANES] = y.try_into().expect("exact chunk");
+    let (chunks_a, tail_a) = a.as_chunks::<LANES>();
+    let (chunks_b, tail_b) = b.as_chunks::<LANES>();
+    for (x, y) in chunks_a.iter().zip(chunks_b) {
         for lane in 0..LANES {
             let delta = x[lane] as f32 * scale_a - y[lane] as f32 * scale_b;
             acc[lane] += delta * delta;
         }
     }
     let mut tail = 0.0f32;
-    for (x, y) in chunks_a.remainder().iter().zip(chunks_b.remainder()) {
+    for (x, y) in tail_a.iter().zip(tail_b) {
         let delta = *x as f32 * scale_a - *y as f32 * scale_b;
         tail += delta * delta;
     }
@@ -156,17 +146,15 @@ pub(crate) fn dot_i8(a: &[i8], b: &[i8]) -> i64 {
     let mut total = 0i64;
     for (block_a, block_b) in a.chunks(INT_BLOCK).zip(b.chunks(INT_BLOCK)) {
         let mut acc = [0i32; INT_LANES];
-        let mut chunks_a = block_a.chunks_exact(INT_LANES);
-        let mut chunks_b = block_b.chunks_exact(INT_LANES);
-        for (x, y) in (&mut chunks_a).zip(&mut chunks_b) {
-            let x: &[i8; INT_LANES] = x.try_into().expect("exact chunk");
-            let y: &[i8; INT_LANES] = y.try_into().expect("exact chunk");
+        let (chunks_a, tail_a) = block_a.as_chunks::<INT_LANES>();
+        let (chunks_b, tail_b) = block_b.as_chunks::<INT_LANES>();
+        for (x, y) in chunks_a.iter().zip(chunks_b) {
             for lane in 0..INT_LANES {
                 acc[lane] += x[lane] as i32 * y[lane] as i32;
             }
         }
         let mut tail = 0i32;
-        for (x, y) in chunks_a.remainder().iter().zip(chunks_b.remainder()) {
+        for (x, y) in tail_a.iter().zip(tail_b) {
             tail += *x as i32 * *y as i32;
         }
         total += acc.iter().map(|lane| *lane as i64).sum::<i64>() + tail as i64;
@@ -181,11 +169,9 @@ pub(crate) fn dot_f32_le_bytes(a: &[f32], bytes: &[u8]) -> f32 {
     let len = a.len().min(bytes.len() / 4);
     let (a, bytes) = (&a[..len], &bytes[..len * 4]);
     let mut acc = [0.0f32; LANES];
-    let mut chunks_a = a.chunks_exact(LANES);
-    let mut chunks_b = bytes.chunks_exact(LANES * 4);
-    for (x, y) in (&mut chunks_a).zip(&mut chunks_b) {
-        let x: &[f32; LANES] = x.try_into().expect("exact chunk");
-        let y: &[u8; LANES * 4] = y.try_into().expect("exact chunk");
+    let (chunks_a, tail_a) = a.as_chunks::<LANES>();
+    let (chunks_b, tail_b) = bytes.as_chunks::<{ LANES * 4 }>();
+    for (x, y) in chunks_a.iter().zip(chunks_b) {
         for lane in 0..LANES {
             let value = f32::from_le_bytes([
                 y[lane * 4],
@@ -197,12 +183,8 @@ pub(crate) fn dot_f32_le_bytes(a: &[f32], bytes: &[u8]) -> f32 {
         }
     }
     let mut tail = 0.0f32;
-    for (x, y) in chunks_a
-        .remainder()
-        .iter()
-        .zip(chunks_b.remainder().chunks_exact(4))
-    {
-        tail += x * f32::from_le_bytes(y.try_into().expect("four bytes"));
+    for (x, y) in tail_a.iter().zip(tail_b.as_chunks::<4>().0) {
+        tail += x * f32::from_le_bytes(*y);
     }
     fold(acc) + tail
 }
@@ -214,11 +196,9 @@ pub(crate) fn l2_squared_f32_le_bytes(a: &[f32], bytes: &[u8]) -> f32 {
     let len = a.len().min(bytes.len() / 4);
     let (a, bytes) = (&a[..len], &bytes[..len * 4]);
     let mut acc = [0.0f32; LANES];
-    let mut chunks_a = a.chunks_exact(LANES);
-    let mut chunks_b = bytes.chunks_exact(LANES * 4);
-    for (x, y) in (&mut chunks_a).zip(&mut chunks_b) {
-        let x: &[f32; LANES] = x.try_into().expect("exact chunk");
-        let y: &[u8; LANES * 4] = y.try_into().expect("exact chunk");
+    let (chunks_a, tail_a) = a.as_chunks::<LANES>();
+    let (chunks_b, tail_b) = bytes.as_chunks::<{ LANES * 4 }>();
+    for (x, y) in chunks_a.iter().zip(chunks_b) {
         for lane in 0..LANES {
             let value = f32::from_le_bytes([
                 y[lane * 4],
@@ -231,12 +211,8 @@ pub(crate) fn l2_squared_f32_le_bytes(a: &[f32], bytes: &[u8]) -> f32 {
         }
     }
     let mut tail = 0.0f32;
-    for (x, y) in chunks_a
-        .remainder()
-        .iter()
-        .zip(chunks_b.remainder().chunks_exact(4))
-    {
-        let delta = x - f32::from_le_bytes(y.try_into().expect("four bytes"));
+    for (x, y) in tail_a.iter().zip(tail_b.as_chunks::<4>().0) {
+        let delta = x - f32::from_le_bytes(*y);
         tail += delta * delta;
     }
     fold(acc) + tail

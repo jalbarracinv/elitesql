@@ -565,7 +565,11 @@ impl WalWriter {
     /// fully framed records in place and therefore has the same ambiguous
     /// outcome as the legacy per-commit path.
     pub fn sync_data(&mut self) -> WalAppendOutcome {
-        let sync_result = crate::durable::sync_data(&self.file);
+        let sync_result = if crate::fault::process().fail("wal_sync") {
+            Err(std::io::Error::other("injected WAL sync failure"))
+        } else {
+            crate::durable::sync_data(&self.file)
+        };
         #[cfg(test)]
         let sync_result = if std::mem::take(&mut self.fail_next_sync) {
             Err(std::io::Error::other("injected WAL sync failure"))
@@ -582,7 +586,22 @@ impl WalWriter {
             // Rolling it back would make its outcome even less knowable and
             // permit version reuse. Publish it logically and tell the caller
             // that crash durability is unknown.
-            Err(error) => WalAppendOutcome::SyncFailed(error),
+            Err(error) => {
+                self.poison_after_sync_failure(&error);
+                WalAppendOutcome::SyncFailed(error)
+            }
+        }
+    }
+
+    /// After a failed barrier the kernel may already have dropped the dirty
+    /// pages of earlier records, and on Linux the next `fsync` reports
+    /// success anyway. A record appended behind them could then be
+    /// acknowledged while standing on lost bytes, so this writer refuses
+    /// every further append; the database must be reopened and its WAL chain
+    /// re-validated.
+    pub fn poison_after_sync_failure(&mut self, error: &std::io::Error) {
+        if self.poisoned.is_none() {
+            self.poisoned = Some(format!("WAL sync failed ({error}); reopen the database"));
         }
     }
 }

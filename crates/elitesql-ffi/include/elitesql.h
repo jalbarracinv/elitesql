@@ -116,6 +116,10 @@ uint32_t elitesql_snapshot_scan(EliteSql *db, EliteSqlSnapshot *snap,
 uint32_t elitesql_checkpoint(EliteSql *db);
 uint32_t elitesql_compact(EliteSql *db);
 
+/* Health: {"writable","fenced","last_maintenance_error","version"}. A fenced
+ * database refuses writes until it is reopened; reads keep working. */
+uint32_t elitesql_health(EliteSql *db, char **result_json);
+
 /* Offline checks (db must not be open elsewhere). */
 uint32_t elitesql_check(const char *path, char **report_json);
 uint32_t elitesql_repair(const char *src, const char *dst, char **report_json);

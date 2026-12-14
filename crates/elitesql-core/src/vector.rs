@@ -1731,8 +1731,10 @@ impl MappedHnsw {
                 .collect()
         } else {
             self.mmap[vector_pos..vector_pos + dim * 4]
-                .chunks_exact(4)
-                .map(|bytes| f32::from_le_bytes(bytes.try_into().expect("four bytes")))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes))
                 .collect()
         }
     }
@@ -2060,8 +2062,8 @@ fn parse_mapped_node<'a>(
                 .ok_or_else(|| Error::Corrupt("vidx: link count overflow".into()))?,
             end,
         )?;
-        for neighbor in bytes.chunks_exact(4) {
-            if u32::from_le_bytes(neighbor.try_into().expect("four bytes")) as usize >= node_count {
+        for neighbor in bytes.as_chunks::<4>().0 {
+            if u32::from_le_bytes(*neighbor) as usize >= node_count {
                 return Err(Error::Corrupt("vidx: neighbor out of range".into()));
             }
         }

@@ -38,6 +38,16 @@ pub struct RestoreReport {
 /// overhead, small enough to keep staging memory bounded.
 const BACKUP_BATCH: usize = 1024;
 
+/// The backup copy is written once and closed. Automatic compaction there
+/// would rewrite it repeatedly as the copy's segments accumulate.
+fn backup_target_options() -> DbOptions {
+    DbOptions {
+        durability: Durability::Fast,
+        auto_compaction: crate::db::AutoCompactionOptions::disabled(),
+        ..DbOptions::default()
+    }
+}
+
 impl Db {
     /// Back up the database into a brand-new directory at `dst` (must not
     /// exist). The copy is logical and snapshot-consistent: it contains
@@ -65,13 +75,7 @@ impl Db {
         let result = (|| {
             // Fast durability defers fsync to the final checkpoint, which
             // publishes the manifest and syncs everything before the rename.
-            let out = Db::create_with(
-                &partial,
-                DbOptions {
-                    durability: Durability::Fast,
-                    ..DbOptions::default()
-                },
-            )?;
+            let out = Db::create_with(&partial, backup_target_options())?;
             let mut report = BackupReport::default();
             let schemas: Vec<_> = self
                 .tables()
@@ -313,4 +317,12 @@ fn copy_dir(src: &Path, dst: &Path, name: &str) -> Result<()> {
     }
     fsync_dir(&to)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn the_backup_copy_does_not_compact_itself() {
+        assert!(!super::backup_target_options().auto_compaction.enabled);
+    }
 }

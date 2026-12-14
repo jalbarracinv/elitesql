@@ -37,6 +37,7 @@ fn auto_options(min_operations: u64) -> AutoCompactionOptions {
         force_reclaim_bytes: u64::MAX,
         max_segments: 1_000,
         min_interval_ms: 0,
+        max_segments_rewrite_bytes: 256 * 1024 * 1024,
     }
 }
 
@@ -116,6 +117,41 @@ fn insert_only_workload_waits_for_the_segment_limit() {
     assert_eq!(stats.automatic_compactions, 1, "{stats:?}");
     assert_eq!(stats.segments, 1);
     assert_eq!(db.scan("docs").unwrap().len(), 4);
+}
+
+/// S01 (plan 2026-12-13): past `max_segments_rewrite_bytes`, the segment
+/// count alone no longer rewrites an insert-only database (which repeated a
+/// full rewrite every `max_segments` checkpoints); only 16 x the count does.
+#[test]
+fn insert_only_database_past_the_rewrite_size_is_not_rewritten_by_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("large-insert-only.esql");
+    let options = AutoCompactionOptions {
+        max_segments: 4,
+        // Every segment exceeds it: stands for a large database.
+        max_segments_rewrite_bytes: 1,
+        ..auto_options(1)
+    };
+    let db = Db::create_with(&path, db_options(options)).unwrap();
+    db.create_table(schema()).unwrap();
+    for i in 0..63 {
+        db.insert("docs", record(&format!("row-{i:03}"), 0))
+            .unwrap();
+        db.checkpoint().unwrap();
+    }
+    db.wait_for_automatic_compaction().unwrap();
+    let stats = db.maintenance_stats();
+    assert_eq!(stats.automatic_compactions, 0, "{stats:?}");
+    assert_eq!(stats.segments, 63);
+
+    // The descriptor bound still applies.
+    db.insert("docs", record("row-063", 0)).unwrap();
+    db.checkpoint().unwrap();
+    db.wait_for_automatic_compaction().unwrap();
+    let stats = db.maintenance_stats();
+    assert_eq!(stats.automatic_compactions, 1, "{stats:?}");
+    assert_eq!(stats.segments, 1);
+    assert_eq!(db.scan("docs").unwrap().len(), 64);
 }
 
 #[test]
@@ -224,6 +260,7 @@ fn concurrent_writers_remain_consistent_while_auto_compacting() {
                 max_segments: 32,
                 min_interval_ms: 0,
                 enabled: true,
+                max_segments_rewrite_bytes: 256 * 1024 * 1024,
             },
             ..DbOptions::default()
         },

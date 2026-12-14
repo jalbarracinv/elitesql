@@ -12,6 +12,10 @@ use super::ast::*;
 use super::lexer::{lex, Lexed, Tok};
 
 const MAX_EXPR_DEPTH: u32 = 64;
+/// Predicate terms per statement (operands of AND/OR chains). Chains are
+/// n-ary, so their length no longer costs stack; this bounds the time and
+/// memory one statement can spend on its predicate.
+pub(crate) const MAX_EXPR_TERMS: usize = 100_000;
 const PARSE_CACHE_ENTRIES: usize = 256;
 const PARSE_CACHE_BYTES: usize = 1024 * 1024;
 const MAX_CACHED_SQL_BYTES: usize = 64 * 1024;
@@ -83,7 +87,11 @@ fn is_select_kw(lexed: &Lexed) -> bool {
 
 pub(crate) fn parse(sql: &str) -> Result<Statement> {
     let toks = lex(sql)?;
-    let mut p = Parser { toks, pos: 0 };
+    let mut p = Parser {
+        toks,
+        pos: 0,
+        expr_terms: 0,
+    };
     let stmt = p.parse_statement()?;
     // Optional trailing semicolon, then end of input.
     p.eat(&Tok::Semi);
@@ -171,6 +179,8 @@ static PARSE_CACHE_HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 struct Parser {
     toks: Vec<Lexed>,
     pos: usize,
+    /// Operands of AND/OR chains seen so far in this statement.
+    expr_terms: usize,
 }
 
 impl Parser {
@@ -1135,22 +1145,47 @@ impl Parser {
 
     fn parse_expr(&mut self, depth: u32, allow_agg: bool) -> Result<Expr> {
         self.guard(depth)?;
-        let mut left = self.parse_and(depth + 1, allow_agg)?;
-        while self.eat_kw("OR") {
-            let right = self.parse_and(depth + 1, allow_agg)?;
-            left = Expr::Or(Box::new(left), Box::new(right));
+        let first = self.parse_and(depth + 1, allow_agg)?;
+        if !self.eat_kw("OR") {
+            return Ok(first);
         }
-        Ok(left)
+        let mut terms = vec![first];
+        loop {
+            self.count_term()?;
+            terms.push(self.parse_and(depth + 1, allow_agg)?);
+            if !self.eat_kw("OR") {
+                break;
+            }
+        }
+        Ok(Expr::Or(terms))
     }
 
     fn parse_and(&mut self, depth: u32, allow_agg: bool) -> Result<Expr> {
         self.guard(depth)?;
-        let mut left = self.parse_not(depth + 1, allow_agg)?;
-        while self.eat_kw("AND") {
-            let right = self.parse_not(depth + 1, allow_agg)?;
-            left = Expr::And(Box::new(left), Box::new(right));
+        let first = self.parse_not(depth + 1, allow_agg)?;
+        if !self.eat_kw("AND") {
+            return Ok(first);
         }
-        Ok(left)
+        let mut terms = vec![first];
+        loop {
+            self.count_term()?;
+            terms.push(self.parse_not(depth + 1, allow_agg)?);
+            if !self.eat_kw("AND") {
+                break;
+            }
+        }
+        Ok(Expr::And(terms))
+    }
+
+    fn count_term(&mut self) -> Result<()> {
+        self.expr_terms += 1;
+        if self.expr_terms >= MAX_EXPR_TERMS {
+            return Err(Error::Sql(format!(
+                "too many predicate terms (limit {MAX_EXPR_TERMS}); \
+                 use fewer conditions or an IN list"
+            )));
+        }
+        Ok(())
     }
 
     fn parse_not(&mut self, depth: u32, allow_agg: bool) -> Result<Expr> {

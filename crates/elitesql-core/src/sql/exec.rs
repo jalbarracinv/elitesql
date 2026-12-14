@@ -186,9 +186,10 @@ impl QueryCursor<'_> {
             // the whole working budget. Reserve accordingly and settle below
             // on twice what the fetched batch holds.
             let reservation = match &self.driver {
-                TableDriver::Empty | TableDriver::Id(_) | TableDriver::Equality(..) => {
-                    admission_bytes(self.db, AdmissionTier::Small)
-                }
+                TableDriver::Empty
+                | TableDriver::Id(_)
+                | TableDriver::IdSet(_)
+                | TableDriver::Equality(..) => admission_bytes(self.db, AdmissionTier::Small),
                 TableDriver::Scan => self.db.memory_options().query_working_bytes,
             };
             let mut memory = match self.db.acquire_query_memory_bytes(reservation) {
@@ -235,6 +236,16 @@ impl QueryCursor<'_> {
                             .unwrap_or_else(empty)
                     }),
                 TableDriver::Id(_) => Ok(empty()),
+                TableDriver::IdSet(ids) => id_set_batch(
+                    self.db,
+                    &self.snapshot,
+                    &self.table,
+                    ids,
+                    self.after_id.as_deref(),
+                    fetch,
+                    keep,
+                    false,
+                ),
                 TableDriver::Equality(column, value) => self.db.find_eq_batch_at_keep_unbudgeted(
                     &self.snapshot,
                     &self.table,
@@ -566,6 +577,7 @@ impl<'a> GrowingReservation<'a> {
 fn single_table_driver_tier(table: &TableCtx, pushdown: &[RExpr]) -> AdmissionTier {
     match table_driver(table, 0, pushdown) {
         TableDriver::Empty | TableDriver::Id(_) => AdmissionTier::Small,
+        TableDriver::IdSet(_) => AdmissionTier::Medium,
         TableDriver::Equality(column, _) => {
             if table
                 .schema
@@ -1159,9 +1171,10 @@ impl Binder<'_> {
                     self.bind_literal(literal)?;
                 }
             }
-            Expr::And(left, right) | Expr::Or(left, right) => {
-                self.bind_expr(left)?;
-                self.bind_expr(right)?;
+            Expr::And(terms) | Expr::Or(terms) => {
+                for term in terms {
+                    self.bind_expr(term)?;
+                }
             }
             Expr::Not(inner) => self.bind_expr(inner)?,
         }
@@ -1274,8 +1287,9 @@ enum RExpr {
         list: Vec<Value>,
         negated: bool,
     },
-    And(Box<RExpr>, Box<RExpr>),
-    Or(Box<RExpr>, Box<RExpr>),
+    /// N-ary, like [`Expr::And`]/[`Expr::Or`].
+    And(Vec<RExpr>),
+    Or(Vec<RExpr>),
     Not(Box<RExpr>),
 }
 
@@ -1357,13 +1371,17 @@ fn resolve_expr(tables: &[TableCtx], expr: &Expr) -> Result<RExpr> {
             list: list.iter().map(literal_to_plain_value).collect(),
             negated: *negated,
         },
-        Expr::And(a, b) => RExpr::And(
-            Box::new(resolve_expr(tables, a)?),
-            Box::new(resolve_expr(tables, b)?),
+        Expr::And(terms) => RExpr::And(
+            terms
+                .iter()
+                .map(|term| resolve_expr(tables, term))
+                .collect::<Result<_>>()?,
         ),
-        Expr::Or(a, b) => RExpr::Or(
-            Box::new(resolve_expr(tables, a)?),
-            Box::new(resolve_expr(tables, b)?),
+        Expr::Or(terms) => RExpr::Or(
+            terms
+                .iter()
+                .map(|term| resolve_expr(tables, term))
+                .collect::<Result<_>>()?,
         ),
         Expr::Not(e) => RExpr::Not(Box::new(resolve_expr(tables, e)?)),
     })
@@ -1551,19 +1569,27 @@ fn eval_ctx(row: &ExecRow, e: &RExpr, having: Option<HavingCtx>) -> Result<Truth
         // Short-circuit on the decisive value, so a NULL-comparison branch
         // never has to be evaluated (and cannot raise a comparison error) once
         // the result is already settled.
-        RExpr::And(a, b) => {
-            let left = eval_ctx(row, a, having)?;
-            if left == Truth::False {
-                return Ok(Truth::False);
+        RExpr::And(terms) => {
+            let mut result = Truth::True;
+            for term in terms {
+                let value = eval_ctx(row, term, having)?;
+                if value == Truth::False {
+                    return Ok(Truth::False);
+                }
+                result = result.and(value);
             }
-            left.and(eval_ctx(row, b, having)?)
+            result
         }
-        RExpr::Or(a, b) => {
-            let left = eval_ctx(row, a, having)?;
-            if left == Truth::True {
-                return Ok(Truth::True);
+        RExpr::Or(terms) => {
+            let mut result = Truth::False;
+            for term in terms {
+                let value = eval_ctx(row, term, having)?;
+                if value == Truth::True {
+                    return Ok(Truth::True);
+                }
+                result = result.or(value);
             }
-            left.or(eval_ctx(row, b, having)?)
+            result
         }
         RExpr::Not(inner) => eval_ctx(row, inner, having)?.not(),
     })
@@ -1577,9 +1603,10 @@ fn not_comparable(a: &Value, b: &Value) -> Error {
 
 fn collect_conjuncts(e: RExpr, out: &mut Vec<RExpr>) {
     match e {
-        RExpr::And(a, b) => {
-            collect_conjuncts(*a, out);
-            collect_conjuncts(*b, out);
+        RExpr::And(terms) => {
+            for term in terms {
+                collect_conjuncts(term, out);
+            }
         }
         other => out.push(other),
     }
@@ -1607,9 +1634,10 @@ fn columns_referenced<'a>(e: &'a RExpr, ti: usize, out: &mut Vec<&'a str>) {
                 add(col.1.as_str());
             }
         }
-        RExpr::And(a, b) | RExpr::Or(a, b) => {
-            columns_referenced(a, ti, out);
-            columns_referenced(b, ti, out);
+        RExpr::And(terms) | RExpr::Or(terms) => {
+            for term in terms {
+                columns_referenced(term, ti, out);
+            }
         }
         RExpr::Not(inner) => columns_referenced(inner, ti, out),
     }
@@ -1689,9 +1717,10 @@ fn tables_referenced(e: &RExpr, out: &mut Vec<usize>) {
             }
         }
         RExpr::IsNull { col, .. } | RExpr::InList { col, .. } => out.push(col.0),
-        RExpr::And(a, b) | RExpr::Or(a, b) => {
-            tables_referenced(a, out);
-            tables_referenced(b, out);
+        RExpr::And(terms) | RExpr::Or(terms) => {
+            for term in terms {
+                tables_referenced(term, out);
+            }
         }
         RExpr::Not(inner) => tables_referenced(inner, out),
     }
@@ -1745,6 +1774,15 @@ fn fetch_table(db: &Db, ctx: &TableCtx, ti: usize, conjuncts: &[RExpr]) -> Resul
         // find_eq selects a secondary index when one exists and otherwise uses
         // the segment-streaming equality scan. Either path narrows the rows
         // before the remaining conjuncts are evaluated.
+        TableDriver::IdSet(ids) => {
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(record) = db.get_unbudgeted(&ctx.schema.name, &id)? {
+                    rows.push((id, record));
+                }
+            }
+            rows
+        }
         TableDriver::Equality(column, key) => db
             .find_eq_unbudgeted(&ctx.schema.name, &column, &key)?
             .into_iter()
@@ -1763,12 +1801,91 @@ fn fetch_table(db: &Db, ctx: &TableCtx, ti: usize, conjuncts: &[RExpr]) -> Resul
     Ok(out)
 }
 
-fn physical_row_id(record: &Record) -> Result<&str> {
-    match record.get(PHYSICAL_ROW_ID) {
-        Some(Value::Text(id)) => Ok(id),
-        _ => Err(Error::Corrupt(
-            "executor row is missing its physical id".into(),
-        )),
+/// Streams the rows of a single-table UPDATE or DELETE that satisfy every
+/// conjunct, with their physical ids, one bounded batch at a time. The
+/// statement used to materialize the whole table (or every row of a
+/// low-cardinality key) before filtering, outside the memory budget: a
+/// `DELETE ... WHERE ts < ?` on a large table could exhaust memory. Only the
+/// transaction's staged writes, which it budgets itself, now grow with the
+/// number of matching rows.
+///
+/// Reads at a snapshot taken now; callers begin their transaction first, so
+/// this snapshot is never older than the transaction's (see `exec_update`).
+fn visit_rows_to_write(
+    db: &Db,
+    table: &TableCtx,
+    conjuncts: &[RExpr],
+    mut visit: impl FnMut(String, Record) -> Result<()>,
+) -> Result<()> {
+    let memory = db.memory_options();
+    let batch_rows = memory
+        .scan_batch_rows
+        .min((memory.query_working_bytes / 1024).max(1));
+    let snapshot = db.snapshot();
+    let driver = table_driver(table, 0, conjuncts);
+    let filter = scan_filter_from(table, 0, conjuncts);
+    let name = &table.schema.name;
+    let mut emit = |id: String, record: Record| -> Result<()> {
+        let row = single_row(0, record);
+        if eval_all(&row, conjuncts)? {
+            visit(id, take_single(row, 0))?;
+        }
+        Ok(())
+    };
+    match &driver {
+        TableDriver::Empty => Ok(()),
+        TableDriver::Id(id) => {
+            if let Some(record) = db.get_at_keep_unbudgeted(&snapshot, name, id, None)? {
+                emit(id.clone(), record)?;
+            }
+            Ok(())
+        }
+        TableDriver::IdSet(..) | TableDriver::Equality(..) | TableDriver::Scan => {
+            let mut after: Option<String> = None;
+            loop {
+                crate::query_control::check_current()?;
+                let batch = match &driver {
+                    TableDriver::IdSet(ids) => id_set_batch(
+                        db,
+                        &snapshot,
+                        name,
+                        ids,
+                        after.as_deref(),
+                        batch_rows,
+                        None,
+                        true,
+                    )?,
+                    TableDriver::Equality(column, value) => db.find_eq_batch_keep_unbudgeted(
+                        name,
+                        column,
+                        value,
+                        after.as_deref(),
+                        batch_rows,
+                        None,
+                        true,
+                    )?,
+                    _ => db.scan_batch_at_filtered_ids_unbudgeted(
+                        &snapshot,
+                        name,
+                        after.as_deref(),
+                        batch_rows,
+                        filter.as_ref(),
+                    )?,
+                };
+                let Some(next) = batch.next else {
+                    return Ok(());
+                };
+                if batch.ids.len() != batch.rows.len() {
+                    return Err(Error::Corrupt(
+                        "scan batch returned rows without their ids".into(),
+                    ));
+                }
+                for (id, record) in batch.ids.into_iter().zip(batch.rows) {
+                    emit(id, record)?;
+                }
+                after = Some(next);
+            }
+        }
     }
 }
 
@@ -2200,6 +2317,39 @@ fn empty_batch() -> ScanBatch {
     }
 }
 
+/// One batch of an `id IN (...)` driver: the next `limit` ids after
+/// `after_id`, looked up at `snapshot`. `next` advances over ids that match
+/// no row too, so a run of missing ids does not end the iteration early.
+#[allow(clippy::too_many_arguments)]
+fn id_set_batch(
+    db: &Db,
+    snapshot: &Snapshot,
+    table: &str,
+    ids: &[String],
+    after_id: Option<&str>,
+    limit: usize,
+    keep: Option<&[&str]>,
+    want_ids: bool,
+) -> Result<ScanBatch> {
+    let start = after_id.map_or(0, |after| ids.partition_point(|id| id.as_str() <= after));
+    let mut batch = ScanBatch {
+        rows: Vec::new(),
+        ids: Vec::new(),
+        next: None,
+        handles: None,
+    };
+    for id in ids[start..].iter().take(limit.max(1)) {
+        batch.next = Some(id.clone());
+        if let Some(record) = db.get_at_keep_unbudgeted(snapshot, table, id, keep)? {
+            batch.rows.push(record);
+            if want_ids {
+                batch.ids.push(id.clone());
+            }
+        }
+    }
+    Ok(batch)
+}
+
 /// One batch of rows for the driven table, with the cursor to resume after.
 /// The rows do not carry their ids: a SELECT resumes past the last of them
 /// and reads none of the others, so allocating one `String` per row bought
@@ -2237,6 +2387,16 @@ fn driven_batch(
                 })
                 .unwrap_or_else(empty))
         }
+        TableDriver::IdSet(ids) => id_set_batch(
+            db,
+            snapshot,
+            &table.schema.name,
+            ids,
+            after_id,
+            limit,
+            keep,
+            false,
+        ),
         TableDriver::Equality(column, value) => db.find_eq_batch_keep_unbudgeted(
             &table.schema.name,
             column,
@@ -3674,13 +3834,17 @@ fn resolve_having_expr(
             list: list.iter().map(literal_to_plain_value).collect(),
             negated: *negated,
         },
-        Expr::And(a, b) => RExpr::And(
-            Box::new(resolve_having_expr(tables, a, group_set, aggs)?),
-            Box::new(resolve_having_expr(tables, b, group_set, aggs)?),
+        Expr::And(terms) => RExpr::And(
+            terms
+                .iter()
+                .map(|term| resolve_having_expr(tables, term, group_set, aggs))
+                .collect::<Result<_>>()?,
         ),
-        Expr::Or(a, b) => RExpr::Or(
-            Box::new(resolve_having_expr(tables, a, group_set, aggs)?),
-            Box::new(resolve_having_expr(tables, b, group_set, aggs)?),
+        Expr::Or(terms) => RExpr::Or(
+            terms
+                .iter()
+                .map(|term| resolve_having_expr(tables, term, group_set, aggs))
+                .collect::<Result<_>>()?,
         ),
         Expr::Not(e) => RExpr::Not(Box::new(resolve_having_expr(tables, e, group_set, aggs)?)),
     })
@@ -4434,6 +4598,7 @@ impl<'a> GraceHashJoin<'a> {
         let mut partitions = self.new_partition_set("root")?;
         let mut left_bytes = vec![0u64; GRACE_JOIN_PARTITIONS];
         for row in left_rows {
+            crate::query_control::check_current()?;
             self.db.record_query_buffer(exec_row_heap_bytes(&row));
             let key = join_key(&col_value(&row, self.existing.0, &self.existing.1));
             let partition = grace_partition(key.as_deref(), 0);
@@ -4588,6 +4753,9 @@ impl<'a> GraceHashJoin<'a> {
         let mut matched_right = vec![false; right_rows.len()];
         let mut left_reader = SpillFrameReader::open(left_path)?;
         while let Some(row) = left_reader.next_exec_row()? {
+            // A skewed key can make a join's output quadratic: honour the
+            // statement deadline and cancellation while probing.
+            crate::query_control::check_current()?;
             let key = join_key(&col_value(&row, self.existing.0, &self.existing.1));
             match key.as_ref().and_then(|key| table_map.get(key)) {
                 Some(indices) if !indices.is_empty() => {
@@ -4667,6 +4835,9 @@ impl<'a> GraceHashJoin<'a> {
             let mut left_reader = SpillFrameReader::open(left_path)?;
             let mut ordinal = 0u64;
             while let Some(row) = left_reader.next_exec_row()? {
+                // A skewed key can make a join's output quadratic: honour the
+                // statement deadline and cancellation while probing.
+                crate::query_control::check_current()?;
                 let key = join_key(&col_value(&row, self.existing.0, &self.existing.1));
                 if let Some(indices) = key.as_ref().and_then(|key| table_map.get(key)) {
                     if self.kind == JoinKind::Left {
@@ -4697,6 +4868,9 @@ impl<'a> GraceHashJoin<'a> {
             let mut ordinal = 0u64;
             let mut matched = [0u8; 1];
             while let Some(row) = left_reader.next_exec_row()? {
+                // A skewed key can make a join's output quadratic: honour the
+                // statement deadline and cancellation while probing.
+                crate::query_control::check_current()?;
                 matched_left.read_exact_at(&mut matched, ordinal)?;
                 if matched[0] == 0 {
                     self.out.push(widen_join_row(&row, self.new_ti, None));
@@ -4758,6 +4932,7 @@ fn exec_join(
 
     if use_index_loop {
         for row in &left_rows {
+            crate::query_control::check_current()?;
             let key = col_value(row, existing.0, &existing.1);
             let matches: Vec<Record> = if key.is_null() {
                 Vec::new()
@@ -5014,7 +5189,9 @@ fn exec_update(
     table: &str,
     sets: &[(String, SetValue)],
     where_clause: Option<&Expr>,
-    reservation: &mut GrowingReservation<'_>,
+    // Matching rows are no longer retained: the transaction budgets the
+    // writes it stages.
+    _reservation: &mut GrowingReservation<'_>,
 ) -> Result<QueryOutput> {
     let schema = db
         .table_schema(table)
@@ -5073,12 +5250,9 @@ fn exec_update(
         // NEWER than the snapshot, which the version check turns into a
         // Conflict and a retry — never into a lost update.
         let mut txn = db.begin();
-        let matching = fetch_table(db, &tables[0], 0, &conjuncts)?;
-        // The matched rows and their staged replacements.
-        reservation.cover(batch_heap_bytes(&matching).saturating_mul(2))?;
         let mut count = 0u64;
-        for rec in &matching {
-            let id = physical_row_id(rec)?;
+        visit_rows_to_write(db, &tables[0], &conjuncts, |id, rec| {
+            let id = id.as_str();
             let mut patch = Record::new();
             for (column, set) in sets {
                 let target = tables[0].schema.column(column).expect("validated above");
@@ -5103,7 +5277,8 @@ fn exec_update(
                 Err(Error::RecordNotFound { .. }) => {} // deleted concurrently
                 Err(e) => return Err(e),
             }
-        }
+            Ok(())
+        })?;
         match txn.commit() {
             Ok(_) => return Ok(QueryOutput::Affected(count)),
             Err(Error::Conflict(m)) => {
@@ -5224,6 +5399,15 @@ fn fetch_table_txn(
             .into_iter()
             .map(|record| (id.clone(), record))
             .collect(),
+        TableDriver::IdSet(ids) => {
+            let mut rows = Vec::with_capacity(ids.len());
+            for id in ids {
+                if let Some(record) = txn.get_unobserved(table, &id)? {
+                    rows.push((id, record));
+                }
+            }
+            rows
+        }
         TableDriver::Equality(column, key) => match txn.find_eq_unobserved(table, &column, &key)? {
             Some(rows) => rows,
             None => txn.scan_unobserved(table)?,
@@ -5469,7 +5653,9 @@ fn exec_delete(
     db: &Db,
     table: &str,
     where_clause: Option<&Expr>,
-    reservation: &mut GrowingReservation<'_>,
+    // Matching rows are no longer retained: the transaction budgets the
+    // writes it stages.
+    _reservation: &mut GrowingReservation<'_>,
 ) -> Result<QueryOutput> {
     let schema = db
         .table_schema(table)
@@ -5487,15 +5673,13 @@ fn exec_delete(
         // the read, or a row edited out of the WHERE clause between the read
         // and `begin()` is deleted anyway with no conflict raised.
         let mut txn = db.begin();
-        let matching = fetch_table(db, &tables[0], 0, &conjuncts)?;
-        reservation.cover(batch_heap_bytes(&matching))?;
         let mut count = 0u64;
-        for rec in &matching {
-            let id = physical_row_id(rec)?;
-            if txn.delete(table, id)? {
+        visit_rows_to_write(db, &tables[0], &conjuncts, |id, _record| {
+            if txn.delete(table, &id)? {
                 count += 1;
             }
-        }
+            Ok(())
+        })?;
         match txn.commit() {
             Ok(_) => return Ok(QueryOutput::Affected(count)),
             Err(Error::Conflict(m)) => {

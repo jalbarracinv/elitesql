@@ -14,6 +14,9 @@ use crate::error::{Error, Result};
 use crate::paged::{ExternalPagedWriter, PagedIndex, PagedPrefixCursor};
 use crate::run_manifest::DerivedRunMeta;
 
+/// Postings merged between two checks of the statement deadline.
+const DEADLINE_CHECK_POSTINGS: usize = 4_096;
+
 /// Persisted definition of a full-text index (stored in the catalog).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextIndexDef {
@@ -293,6 +296,11 @@ impl TextIdx {
             let mut df = 0usize;
             while counter.next()?.is_some() {
                 df += 1;
+                // A common term has a posting per document: honour the
+                // statement deadline while counting them.
+                if df.is_multiple_of(DEADLINE_CHECK_POSTINGS) {
+                    crate::query_control::check_current()?;
+                }
             }
             let df = df as f32;
             if df == 0.0 {
@@ -305,7 +313,12 @@ impl TextIdx {
         }
 
         let mut best = BinaryHeap::with_capacity(limit.saturating_add(1));
+        let mut merged = 0usize;
         loop {
+            merged += 1;
+            if merged.is_multiple_of(DEADLINE_CHECK_POSTINGS) {
+                crate::query_control::check_current()?;
+            }
             let Some(id) = streams
                 .iter()
                 .filter_map(|(_, _, head)| head.as_ref().map(|posting| posting.id.as_str()))
@@ -832,11 +845,10 @@ impl ScoreHasher {
 impl std::hash::Hasher for ScoreHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        let mut chunks = bytes.chunks_exact(8);
-        for chunk in &mut chunks {
-            self.add(u64::from_le_bytes(chunk.try_into().expect("eight bytes")));
+        let (chunks, tail) = bytes.as_chunks::<8>();
+        for chunk in chunks {
+            self.add(u64::from_le_bytes(*chunk));
         }
-        let tail = chunks.remainder();
         if !tail.is_empty() {
             let mut buf = [0u8; 8];
             buf[..tail.len()].copy_from_slice(tail);

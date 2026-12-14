@@ -3,6 +3,8 @@ mod cow;
 mod maintenance;
 mod reads;
 mod secondary;
+#[cfg(test)]
+mod stability_tests;
 use commit::*;
 use maintenance::*;
 pub(crate) use reads::json_heap_bytes;
@@ -310,10 +312,18 @@ pub struct AutoCompactionOptions {
     /// Compact regardless of operation count once this many segment bytes are
     /// estimated to be reclaimable.
     pub force_reclaim_bytes: u64,
-    /// Merge segments at this count even for an insert-only workload.
+    /// Merge segments at this count even for an insert-only workload, while
+    /// the segments total at most `max_segments_rewrite_bytes` (see there).
     pub max_segments: usize,
     /// Minimum delay after one automatic attempt before another can be queued.
     pub min_interval_ms: u64,
+    /// A segment-count compaction rewrites the whole database. Below this
+    /// size that is cheap; above it, an insert-only database would be
+    /// rewritten again every `max_segments` checkpoints, which grows the
+    /// total write volume quadratically and blocks commits for each rewrite.
+    /// Past it, the count alone triggers only at 16 x `max_segments`, to
+    /// bound open descriptors; reclaimable space still triggers as usual.
+    pub max_segments_rewrite_bytes: u64,
 }
 
 impl AutoCompactionOptions {
@@ -358,6 +368,7 @@ impl Default for AutoCompactionOptions {
             force_reclaim_bytes: 256 * 1024 * 1024,
             max_segments: 64,
             min_interval_ms: 60_000,
+            max_segments_rewrite_bytes: 256 * 1024 * 1024,
         }
     }
 }
@@ -535,6 +546,14 @@ pub struct MaintenanceStats {
     /// exactly, which costs a walk of every posting they hold. It used to do
     /// so on every commit; see `DERIVED_BYTES_SAMPLE_COMMITS`.
     pub derived_size_walks: u64,
+    /// Blob GC passes abandoned because a reference lookup failed. Nothing
+    /// is deleted on such a pass; the space is reclaimed by a later one.
+    /// [`Db::last_maintenance_error`] carries the cause.
+    pub blob_gc_aborted: u64,
+    /// Background primary checkpoints that failed or panicked.
+    pub checkpoint_failures: u64,
+    /// Maintenance jobs that panicked. The worker survives each one.
+    pub maintenance_panics: u64,
 }
 
 /// Where one committed record version lives.
@@ -1783,8 +1802,7 @@ fn maybe_schedule_primary_compaction(shared: &Shared) {
     }
     let sent = shared
         .maintenance_tx
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .as_ref()
         .is_some_and(|sender| sender.send(MaintenanceJob::CompactPrimaryRuns).is_ok());
     if !sent {
@@ -1850,7 +1868,7 @@ fn compact_one_primary_level(shared: &Arc<Shared>) -> Result<()> {
     // Release the working-set permit before publication to preserve that
     // global lock order; publication itself allocates no database-sized set.
     drop(maintenance_memory);
-    let _publication = shared.primary_manifest_publication.lock().unwrap();
+    let _publication = shared.primary_manifest_publication.lock_unpoisoned();
     fs::rename(&pending, &path)?;
     fsync_dir(&indexes_dir)?;
     let selected_names: HashSet<_> = selected
@@ -1955,8 +1973,7 @@ fn maybe_schedule_secondary_compaction(shared: &Shared) {
     }
     let sent = shared
         .maintenance_tx
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .as_ref()
         .is_some_and(|sender| sender.send(MaintenanceJob::CompactSecondaryRuns).is_ok());
     if !sent {
@@ -2010,7 +2027,7 @@ fn compact_one_secondary_level(shared: &Arc<Shared>) -> Result<()> {
     };
     let output_index = Arc::new(PagedIndex::open(&path)?);
     validate_secondary_run(&output_index)?;
-    let _publication = shared.derived_manifest_publication.lock().unwrap();
+    let _publication = shared.derived_manifest_publication.lock_unpoisoned();
 
     let selected_names: HashSet<_> = selected
         .iter()
@@ -2095,7 +2112,7 @@ fn compact_one_secondary_level(shared: &Arc<Shared>) -> Result<()> {
     shared
         .secondary_run_compaction_bytes_written
         .fetch_add(output_bytes, AtomicOrdering::Relaxed);
-    if !shared.background_derived.lock().unwrap().running {
+    if !shared.background_derived.lock_unpoisoned().running {
         cleanup_orphan_sidx(&shared.dir, &catalog);
     }
     Ok(())
@@ -2131,8 +2148,7 @@ fn maybe_schedule_text_compaction(shared: &Shared) {
     }
     let sent = shared
         .maintenance_tx
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .as_ref()
         .is_some_and(|sender| sender.send(MaintenanceJob::CompactTextRuns).is_ok());
     if !sent {
@@ -2184,7 +2200,7 @@ fn compact_one_text_level(shared: &Arc<Shared>) -> Result<()> {
     };
     let output_index = Arc::new(PagedIndex::open(&path)?);
     validate_text_run(&output_index)?;
-    let _publication = shared.derived_manifest_publication.lock().unwrap();
+    let _publication = shared.derived_manifest_publication.lock_unpoisoned();
 
     let selected_names: HashSet<_> = selected
         .iter()
@@ -2277,7 +2293,7 @@ fn compact_one_text_level(shared: &Arc<Shared>) -> Result<()> {
     shared
         .text_run_compaction_bytes_written
         .fetch_add(output_bytes, AtomicOrdering::Relaxed);
-    if !shared.background_derived.lock().unwrap().running {
+    if !shared.background_derived.lock_unpoisoned().running {
         cleanup_orphan_tidx(&shared.dir, &catalog);
     }
     Ok(())
@@ -2955,7 +2971,7 @@ impl State {
                 .collect(),
         );
         self.catalog = catalog;
-        *published.write().unwrap() = self.schemas.clone();
+        *published.write_unpoisoned() = self.schemas.clone();
     }
 
     fn index_delta_memory_bytes(&self) -> usize {
@@ -3059,6 +3075,9 @@ struct CoordinatedCommit {
     result: Mutex<Option<Result<u64>>>,
     changed: Condvar,
     lead: AtomicBool,
+    /// Set once a result was stored, so an interrupted batch completes only
+    /// the members it never reached.
+    completed: AtomicBool,
     queued_at: Instant,
 }
 
@@ -3069,32 +3088,54 @@ impl CoordinatedCommit {
             result: Mutex::new(None),
             changed: Condvar::new(),
             lead: AtomicBool::new(false),
+            completed: AtomicBool::new(false),
             queued_at: Instant::now(),
         }
     }
 
     fn complete(&self, result: Result<u64>) {
-        *self.result.lock().unwrap() = Some(result);
+        let mut slot = self
+            .result
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        self.completed.store(true, AtomicOrdering::Release);
+        *slot = Some(result);
         self.changed.notify_one();
+    }
+
+    /// Completes a member the interrupted batch never reached. A member
+    /// that already has its result keeps it.
+    fn complete_if_pending(&self, error: impl FnOnce() -> Error) {
+        let mut result = self
+            .result
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if !self.completed.swap(true, AtomicOrdering::AcqRel) {
+            *result = Some(Err(error()));
+            self.changed.notify_one();
+        }
     }
 
     fn promote_to_leader(&self) {
         // Hold the same mutex used by the waiter while publishing the baton.
         // Otherwise a notify between the waiter's predicate check and its
         // actual sleep could be lost and leave the coordinator stalled.
-        let _result = self.result.lock().unwrap();
+        let _result = self.result.lock_unpoisoned();
         self.lead.store(true, AtomicOrdering::Release);
         self.changed.notify_one();
     }
 
     fn take_result(&self) -> Option<Result<u64>> {
-        self.result.lock().unwrap().take()
+        self.result.lock_unpoisoned().take()
     }
 
     fn wait_for_result_or_lead(&self) -> Option<Result<u64>> {
-        let mut result = self.result.lock().unwrap();
+        let mut result = self.result.lock_unpoisoned();
         while result.is_none() && !self.lead.swap(false, AtomicOrdering::AcqRel) {
-            result = self.changed.wait(result).unwrap();
+            result = self
+                .changed
+                .wait(result)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         result.take()
     }
@@ -3222,7 +3263,50 @@ impl Drop for PointReadAdmission<'_> {
     }
 }
 
-enum CommitMutex {
+/// Engine mutexes never turn poisoning into a panic. A panic while one was
+/// held may have left what it guards half changed, so it fences writes
+/// instead (`Shared::poisoned_lock`, checked by `ensure_canonical_writable`);
+/// every later caller gets a clean error or, for reads, the last state,
+/// rather than a cascade of panics through `.unwrap()`.
+trait LockUnpoisoned<T> {
+    fn lock_unpoisoned(&self) -> MutexGuard<'_, T>;
+}
+
+impl<T> LockUnpoisoned<T> for Mutex<T> {
+    fn lock_unpoisoned(&self) -> MutexGuard<'_, T> {
+        self.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// [`LockUnpoisoned`] for the engine's standard `RwLock`s.
+trait RwLockUnpoisoned<T> {
+    fn read_unpoisoned(&self) -> std::sync::RwLockReadGuard<'_, T>;
+    fn write_unpoisoned(&self) -> std::sync::RwLockWriteGuard<'_, T>;
+}
+
+impl<T> RwLockUnpoisoned<T> for RwLock<T> {
+    fn read_unpoisoned(&self) -> std::sync::RwLockReadGuard<'_, T> {
+        self.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn write_unpoisoned(&self) -> std::sync::RwLockWriteGuard<'_, T> {
+        self.write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+struct CommitMutex {
+    kind: CommitMutexKind,
+    /// Set when a guard was dropped by a panic: whatever it was changing
+    /// (the WAL writer, the memtable accounting) may be half done. The
+    /// parking_lot mutex never poisons, so this is the one record of it for
+    /// both kinds; `ensure_canonical_writable` fences writes on it.
+    panicked: AtomicBool,
+}
+
+enum CommitMutexKind {
     /// Preserve the standard mutex's scheduling behavior for Safe group
     /// commit, where short bursts should append before one elected fsync.
     Safe(Mutex<CommitState>),
@@ -3231,25 +3315,91 @@ enum CommitMutex {
     Concurrent(ParkingMutex<CommitState>),
 }
 
+// `CommitHeld` comes first so it drops first: a panic is recorded while the
+// mutex is still held, before another thread can take it.
 enum CommitGuard<'a> {
-    Safe(MutexGuard<'a, CommitState>),
-    Concurrent(ParkingMutexGuard<'a, CommitState>),
+    Safe(CommitHeld<'a>, MutexGuard<'a, CommitState>),
+    Concurrent(CommitHeld<'a>, ParkingMutexGuard<'a, CommitState>),
+}
+
+thread_local! {
+    /// How many commit-mutex guards this thread holds (debug builds check
+    /// the lock order with it; see [`assert_commit_not_held`]).
+    static COMMIT_HELD: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Marks the current thread as holding the commit mutex for as long as the
+/// guard that owns it lives, and records a panic that drops it. Like std's
+/// poison flag, only a panic that started while the mutex was held counts,
+/// not a lock taken and released during an unrelated unwind.
+struct CommitHeld<'a> {
+    panicked: &'a AtomicBool,
+    panicking_at_lock: bool,
+}
+
+impl<'a> CommitHeld<'a> {
+    fn mark(panicked: &'a AtomicBool) -> Self {
+        COMMIT_HELD.with(|held| held.set(held.get() + 1));
+        CommitHeld {
+            panicked,
+            panicking_at_lock: std::thread::panicking(),
+        }
+    }
+}
+
+impl Drop for CommitHeld<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !self.panicking_at_lock {
+            self.panicked.store(true, AtomicOrdering::Release);
+        }
+        COMMIT_HELD.with(|held| held.set(held.get().saturating_sub(1)));
+    }
+}
+
+/// Lock order: the maintenance exclusion (and the maintenance pool) before
+/// the commit mutex, never the reverse. A background checkpoint holds the
+/// exclusion and then needs the commit mutex to swap the WAL, so waiting for
+/// the exclusion with the commit mutex held can deadlock every writer.
+/// Non-blocking `try_acquire` is always allowed.
+fn assert_commit_not_held(what: &str) {
+    debug_assert!(
+        COMMIT_HELD.with(|held| held.get()) == 0,
+        "lock order violation: {what} waited with the commit mutex held"
+    );
 }
 
 impl CommitMutex {
     fn new(state: CommitState, durability: Durability) -> Self {
-        if durability == Durability::Safe {
-            Self::Safe(Mutex::new(state))
+        let kind = if durability == Durability::Safe {
+            CommitMutexKind::Safe(Mutex::new(state))
         } else {
-            Self::Concurrent(ParkingMutex::new(state))
+            CommitMutexKind::Concurrent(ParkingMutex::new(state))
+        };
+        Self {
+            kind,
+            panicked: AtomicBool::new(false),
         }
     }
 
     fn lock(&self) -> CommitGuard<'_> {
-        match self {
-            Self::Safe(mutex) => CommitGuard::Safe(mutex.lock().unwrap()),
-            Self::Concurrent(mutex) => CommitGuard::Concurrent(mutex.lock()),
+        match &self.kind {
+            // A panic under this mutex fences writes (see `panicked`); the
+            // lock itself stays usable so reads, close and recovery do not
+            // panic in turn.
+            CommitMutexKind::Safe(mutex) => {
+                let guard = mutex.lock().unwrap_or_else(|poison| poison.into_inner());
+                CommitGuard::Safe(CommitHeld::mark(&self.panicked), guard)
+            }
+            CommitMutexKind::Concurrent(mutex) => {
+                let guard = mutex.lock();
+                CommitGuard::Concurrent(CommitHeld::mark(&self.panicked), guard)
+            }
         }
+    }
+
+    /// Whether a panic dropped a guard of this mutex.
+    fn panicked(&self) -> bool {
+        self.panicked.load(AtomicOrdering::Acquire)
     }
 }
 
@@ -3258,8 +3408,8 @@ impl Deref for CommitGuard<'_> {
 
     fn deref(&self) -> &Self::Target {
         match self {
-            Self::Safe(guard) => guard,
-            Self::Concurrent(guard) => guard,
+            Self::Safe(_, guard) => guard,
+            Self::Concurrent(_, guard) => guard,
         }
     }
 }
@@ -3267,8 +3417,8 @@ impl Deref for CommitGuard<'_> {
 impl DerefMut for CommitGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
-            Self::Safe(guard) => guard,
-            Self::Concurrent(guard) => guard,
+            Self::Safe(_, guard) => guard,
+            Self::Concurrent(_, guard) => guard,
         }
     }
 }
@@ -3276,8 +3426,14 @@ impl DerefMut for CommitGuard<'_> {
 impl CommitGuard<'_> {
     fn unlock_fair(self) {
         match self {
-            Self::Safe(guard) => drop(guard),
-            Self::Concurrent(guard) => ParkingMutexGuard::unlock_fair(guard),
+            Self::Safe(held, guard) => {
+                drop(held);
+                drop(guard);
+            }
+            Self::Concurrent(held, guard) => {
+                drop(held);
+                ParkingMutexGuard::unlock_fair(guard);
+            }
         }
     }
 }
@@ -3342,14 +3498,17 @@ impl WalSyncGroup {
     }
 
     fn complete(&self, result: WalGroupResult) {
-        *self.result.lock().unwrap() = Some(result);
+        *self.result.lock_unpoisoned() = Some(result);
         self.done.notify_all();
     }
 
     fn wait(&self) -> WalGroupResult {
-        let mut result = self.result.lock().unwrap();
+        let mut result = self.result.lock_unpoisoned();
         while result.is_none() {
-            result = self.done.wait(result).unwrap();
+            result = self
+                .done
+                .wait(result)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
         }
         result.as_ref().expect("group completion stored").clone()
     }
@@ -3387,6 +3546,7 @@ impl MaintenanceSerial {
     }
 
     fn acquire(self: &Arc<Self>) -> SerialLease {
+        assert_commit_not_held("the maintenance exclusion");
         let mut busy = self
             .busy
             .lock()
@@ -3399,6 +3559,23 @@ impl MaintenanceSerial {
         }
         *busy = true;
         SerialLease(self.clone())
+    }
+
+    /// Waits until no maintenance task holds the exclusion, without taking
+    /// it. Callers that found it busy release the commit mutex first, wait
+    /// here, and retry.
+    fn wait_idle(&self) {
+        assert_commit_not_held("the maintenance exclusion");
+        let mut busy = self
+            .busy
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        while *busy {
+            busy = self
+                .idle
+                .wait(busy)
+                .unwrap_or_else(|poison| poison.into_inner());
+        }
     }
 
     fn try_acquire(self: &Arc<Self>) -> Option<SerialLease> {
@@ -3499,6 +3676,22 @@ impl CommitState {
     }
 }
 
+/// Counters for failures that degrade maintenance without stopping the
+/// database. Exposed through [`MaintenanceStats`].
+#[derive(Default)]
+struct StabilityCounters {
+    /// Blob GC passes abandoned because a reference lookup failed.
+    blob_gc_aborted: AtomicU64,
+    /// Background primary checkpoints that failed or panicked.
+    checkpoint_failures: AtomicU64,
+    /// Maintenance jobs (compaction, run merges) that panicked.
+    maintenance_panics: AtomicU64,
+    /// Set when the handle starts closing: queued automatic compactions are
+    /// skipped and a running one stops early, so closing does not wait for a
+    /// full rewrite of the database.
+    closing: AtomicBool,
+}
+
 struct Shared {
     dir: PathBuf,
     /// `dir/blobs`, resolved once so read paths that release the state lock
@@ -3506,6 +3699,11 @@ struct Shared {
     blobs: PathBuf,
     opts: DbOptions,
     memory_governor: Arc<MemoryGovernor>,
+    /// Armed fault points (tests and the `fault-injection` feature only;
+    /// a zero-sized no-op otherwise).
+    faults: crate::fault::Faults,
+    /// Failure and degradation counters added by the 2026-12 stability plan.
+    stability: StabilityCounters,
     /// Held for the lifetime of the Db: process-level exclusion.
     _lock_file: File,
     /// std's queue-based lock: measured against `parking_lot::RwLock` on the
@@ -3705,6 +3903,56 @@ struct Shared {
     query_peak_buffer_bytes: AtomicU64,
 }
 
+impl Shared {
+    /// The first engine lock a panic dropped while it was held, if any: what
+    /// it guards may be half changed, so writes stay fenced until reopen.
+    /// Locks taken only by readers and the error records themselves are not
+    /// listed: a reader cannot leave shared state half written.
+    fn poisoned_lock(&self) -> Option<&'static str> {
+        let locks: [(&'static str, bool); 18] = [
+            ("commit", self.commit.panicked()),
+            ("state", self.state.is_poisoned()),
+            ("ddl", self.ddl.is_poisoned()),
+            ("commit coordinator", self.commit_coordinator.is_poisoned()),
+            (
+                "pending blob publications",
+                self.pending_blob_publications.is_poisoned(),
+            ),
+            ("published schemas", self.published_schemas.is_poisoned()),
+            ("last generated id", self.last_generated_id.is_poisoned()),
+            ("vector queue", self.vector_tx.is_poisoned()),
+            ("maintenance queue", self.maintenance_tx.is_poisoned()),
+            ("checkpoint queue", self.checkpoint_tx.is_poisoned()),
+            ("derived queue", self.derived_tx.is_poisoned()),
+            (
+                "background checkpoint",
+                self.background_checkpoint.is_poisoned(),
+            ),
+            ("background derived", self.background_derived.is_poisoned()),
+            (
+                "derived manifest publication",
+                self.derived_manifest_publication.is_poisoned(),
+            ),
+            (
+                "primary manifest publication",
+                self.primary_manifest_publication.is_poisoned(),
+            ),
+            (
+                "rejected vector merges",
+                self.vector_merge_rejected.is_poisoned(),
+            ),
+            ("auto compaction", self.auto_compaction_state.is_poisoned()),
+            (
+                "compaction snapshots",
+                self.compaction_retained_snapshots.is_poisoned(),
+            ),
+        ];
+        locks
+            .into_iter()
+            .find_map(|(name, poisoned)| poisoned.then_some(name))
+    }
+}
+
 /// A stable read position. Reads through a snapshot see the database exactly
 /// as it was at this commit version. While the snapshot is alive, compaction
 /// keeps the versions it needs.
@@ -3806,8 +4054,7 @@ impl SnapshotRegistry {
     fn register(&self, version: u64) -> u8 {
         let shard = Self::shard_of_this_thread();
         *self.shards[shard as usize]
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .entry(version)
             .or_insert(0) += 1;
         shard
@@ -3815,7 +4062,7 @@ impl SnapshotRegistry {
 
     /// Release one snapshot; true when its shard holds `version` no more.
     fn release(&self, shard: u8, version: u64) -> bool {
-        let mut snaps = self.shards[shard as usize].lock().unwrap();
+        let mut snaps = self.shards[shard as usize].lock_unpoisoned();
         match snaps.get_mut(&version) {
             Some(count) => {
                 *count -= 1;
@@ -3834,7 +4081,7 @@ impl SnapshotRegistry {
     fn holds(&self, version: u64) -> bool {
         self.shards
             .iter()
-            .any(|shard| shard.lock().unwrap().contains_key(&version))
+            .any(|shard| shard.lock_unpoisoned().contains_key(&version))
     }
 
     /// Every version some snapshot holds, ascending and without repeats.
@@ -3842,7 +4089,7 @@ impl SnapshotRegistry {
         let mut versions: Vec<u64> = self
             .shards
             .iter()
-            .flat_map(|shard| shard.lock().unwrap().keys().copied().collect::<Vec<_>>())
+            .flat_map(|shard| shard.lock_unpoisoned().keys().copied().collect::<Vec<_>>())
             .collect();
         versions.sort_unstable();
         versions.dedup();
@@ -3863,8 +4110,7 @@ fn release_snapshot(shared: &Shared, shard: u8, version: u64) {
     }
     if shared
         .compaction_retained_snapshots
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .remove(&version)
     {
         shared
@@ -4255,25 +4501,29 @@ pub struct Db {
 
 impl Drop for Db {
     fn drop(&mut self) {
+        self.shared
+            .stability
+            .closing
+            .store(true, AtomicOrdering::Release);
         // A frozen generation remains necessary for reads and WAL recovery
         // until its publication finishes, so drain it before other workers.
-        *self.shared.checkpoint_tx.lock().unwrap() = None;
+        *self.shared.checkpoint_tx.lock_unpoisoned() = None;
         if let Some(handle) = self.checkpoint_thread.take() {
             let _ = handle.join();
         }
-        *self.shared.derived_tx.lock().unwrap() = None;
+        *self.shared.derived_tx.lock_unpoisoned() = None;
         if let Some(handle) = self.derived_thread.take() {
             let _ = handle.join();
         }
         // Finish an already queued/running compaction before releasing the
         // process lock. No new jobs can be queued once this sender is gone.
-        *self.shared.maintenance_tx.lock().unwrap() = None;
+        *self.shared.maintenance_tx.lock_unpoisoned() = None;
         if let Some(handle) = self.maintenance_thread.take() {
             let _ = handle.join();
         }
         // Close the channel so the background indexer exits, then join it
         // so every pending async vector lands before the graph is dumped.
-        *self.shared.vector_tx.lock().unwrap() = None;
+        *self.shared.vector_tx.lock_unpoisoned() = None;
         if let Some(handle) = self.vector_thread.take() {
             let _ = handle.join();
         }
@@ -4308,6 +4558,34 @@ fn record_maintenance_error(shared: &Shared, message: impl Into<String>) {
         .unwrap_or_else(|poison| poison.into_inner()) = Some(message.into());
 }
 
+fn reset_after_maintenance_panic(shared: &Shared, message: &str) {
+    record_maintenance_error(shared, format!("maintenance job panicked: {message}"));
+    shared
+        .index_maintenance_failures
+        .fetch_add(1, AtomicOrdering::Relaxed);
+    shared
+        .stability
+        .maintenance_panics
+        .fetch_add(1, AtomicOrdering::Relaxed);
+    shared
+        .primary_compaction_scheduled
+        .store(false, AtomicOrdering::Release);
+    shared
+        .secondary_compaction_scheduled
+        .store(false, AtomicOrdering::Release);
+    shared
+        .text_compaction_scheduled
+        .store(false, AtomicOrdering::Release);
+    shared
+        .vector_merge_scheduled
+        .store(false, AtomicOrdering::Release);
+    shared
+        .auto_compaction_state
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .scheduled = false;
+}
+
 fn maintenance_wait_error(shared: &Shared, operation: &str) -> Error {
     let message = shared
         .maintenance_worker_error
@@ -4332,13 +4610,18 @@ fn finish_db(shared: Arc<Shared>) -> Db {
     // the memory governor supplies the bound, while `send` never parks the
     // global commit mutex behind a slower indexing worker.
     let (tx, rx) = mpsc::channel::<VecJob>();
-    *shared.vector_tx.lock().unwrap() = Some(tx);
+    *shared.vector_tx.lock_unpoisoned() = Some(tx);
     let sh = shared.clone();
     let handle = std::thread::spawn(move || {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             while let Ok(job) = rx.recv() {
-                {
-                    let st = sh.state.write().unwrap();
+                let mut inserting = false;
+                let indexed = catch_unwind(AssertUnwindSafe(|| {
+                    // Read is enough: commits take the state lock for
+                    // writing, so none can change this row meanwhile, while
+                    // readers no longer queue behind every graph insert. The
+                    // graph has its own lock.
+                    let st = sh.state.read().unwrap();
                     // A newer update/delete can commit before this background
                     // job runs. Never let an old queued vector resurrect or
                     // overwrite that newer canonical state.
@@ -4348,10 +4631,29 @@ fn finish_db(shared: Arc<Shared>) -> Db {
                         .flatten()
                         .is_some_and(|entry| entry.version == job.version && !entry.is_tombstone());
                     if still_current {
+                        sh.faults.panic_point("vector_job");
                         if let Some(vidx) = st.vector.get(&(job.table, job.column)) {
+                            inserting = true;
                             vidx.write().insert(&job.id, &job.vector);
                         }
                     }
+                }));
+                if let Err(panic) = indexed {
+                    if inserting {
+                        // Mid-insert, the graph may hold half-linked nodes:
+                        // stop the worker as before, so the backlog stays
+                        // charged and checkpoints refuse to persist it.
+                        std::panic::resume_unwind(panic);
+                    }
+                    // Before the insert, the graph only misses this vector
+                    // until the index is rebuilt; the worker keeps going.
+                    record_maintenance_error(
+                        &sh,
+                        format!(
+                            "vector indexing panicked: {}",
+                            panic_message(panic.as_ref())
+                        ),
+                    );
                 }
                 sh.vector_backlog.fetch_sub(1, AtomicOrdering::SeqCst);
             }
@@ -4366,184 +4668,215 @@ fn finish_db(shared: Arc<Shared>) -> Db {
     });
 
     let (maintenance_tx, maintenance_rx) = mpsc::channel::<MaintenanceJob>();
-    *shared.maintenance_tx.lock().unwrap() = Some(maintenance_tx);
+    *shared.maintenance_tx.lock_unpoisoned() = Some(maintenance_tx);
     let maintenance_shared = shared.clone();
     let maintenance_handle = std::thread::spawn(move || {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             while let Ok(job) = maintenance_rx.recv() {
-                match job {
-                    MaintenanceJob::Compact => {
-                        let should_run = auto_compaction_needed(&maintenance_shared);
-                        if should_run {
-                            let before = segment_bytes(&maintenance_shared);
-                            let started = Instant::now();
-                            let result =
-                                Db::rewrite_segments_shared(&maintenance_shared, &Rewrite::None);
-                            let nanos = started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
-                            if result.is_ok() {
-                                let after = segment_bytes(&maintenance_shared);
-                                maintenance_shared
-                                    .automatic_compaction_count
-                                    .fetch_add(1, AtomicOrdering::Relaxed);
-                                maintenance_shared
-                                    .automatic_compaction_nanos
-                                    .fetch_add(nanos, AtomicOrdering::Relaxed);
-                                maintenance_shared
-                                    .automatic_compaction_bytes_reclaimed
-                                    .fetch_add(
-                                        before.saturating_sub(after),
-                                        AtomicOrdering::Relaxed,
-                                    );
-                            } else {
-                                record_maintenance_error(
+                let job_outcome = catch_unwind(AssertUnwindSafe(|| {
+                    maintenance_shared.faults.panic_point("maintenance_job");
+                    match job {
+                        MaintenanceJob::Compact => {
+                            let should_run = auto_compaction_needed(&maintenance_shared);
+                            if should_run {
+                                let before = segment_bytes(&maintenance_shared);
+                                let started = Instant::now();
+                                let result = Db::rewrite_segments_shared(
                                     &maintenance_shared,
-                                    "automatic segment compaction failed",
+                                    &Rewrite::None,
                                 );
-                                maintenance_shared
-                                    .automatic_compaction_failures
-                                    .fetch_add(1, AtomicOrdering::Relaxed);
-                            }
-                        }
-                        let mut auto = maintenance_shared.auto_compaction_state.lock().unwrap();
-                        auto.scheduled = false;
-                        if should_run {
-                            auto.last_attempt = Some(Instant::now());
-                        }
-                    }
-                    MaintenanceJob::CompactPrimaryRuns => {
-                        let mut failed = false;
-                        while primary_compaction_needed(&maintenance_shared) {
-                            if compact_one_primary_level(&maintenance_shared).is_err() {
-                                record_maintenance_error(
-                                    &maintenance_shared,
-                                    "primary run compaction failed",
-                                );
-                                failed = true;
-                                maintenance_shared
-                                    .index_maintenance_failures
-                                    .fetch_add(1, AtomicOrdering::Relaxed);
-                                break;
-                            }
-                        }
-                        maintenance_shared
-                            .primary_compaction_scheduled
-                            .store(false, AtomicOrdering::Release);
-                        if !failed {
-                            maybe_schedule_primary_compaction(&maintenance_shared);
-                        }
-                    }
-                    MaintenanceJob::CompactSecondaryRuns => {
-                        let mut failed = false;
-                        while secondary_compaction_needed(&maintenance_shared) {
-                            if compact_one_secondary_level(&maintenance_shared).is_err() {
-                                record_maintenance_error(
-                                    &maintenance_shared,
-                                    "secondary run compaction failed",
-                                );
-                                failed = true;
-                                maintenance_shared
-                                    .index_maintenance_failures
-                                    .fetch_add(1, AtomicOrdering::Relaxed);
-                                break;
-                            }
-                        }
-                        maintenance_shared
-                            .secondary_compaction_scheduled
-                            .store(false, AtomicOrdering::Release);
-                        if !failed {
-                            maybe_schedule_secondary_compaction(&maintenance_shared);
-                        }
-                    }
-                    MaintenanceJob::CompactTextRuns => {
-                        let mut failed = false;
-                        while text_compaction_needed(&maintenance_shared) {
-                            if compact_one_text_level(&maintenance_shared).is_err() {
-                                record_maintenance_error(
-                                    &maintenance_shared,
-                                    "text run compaction failed",
-                                );
-                                failed = true;
-                                maintenance_shared
-                                    .index_maintenance_failures
-                                    .fetch_add(1, AtomicOrdering::Relaxed);
-                                break;
-                            }
-                        }
-                        maintenance_shared
-                            .text_compaction_scheduled
-                            .store(false, AtomicOrdering::Release);
-                        if !failed {
-                            maybe_schedule_text_compaction(&maintenance_shared);
-                        }
-                    }
-                    MaintenanceJob::MergeVectorRuns => {
-                        // A merge that made no progress (the run set changed
-                        // under it) is not retried in a loop; the next
-                        // publication schedules it again.
-                        let mut reschedule = true;
-                        while vector_merge_needed(&maintenance_shared) {
-                            match merge_one_vector_run_group(&maintenance_shared) {
-                                Ok(true) => {}
-                                Ok(false) => {
-                                    reschedule = false;
-                                    break;
-                                }
-                                Err(_) => {
+                                let nanos =
+                                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                                if let Err(error) = &result {
                                     record_maintenance_error(
                                         &maintenance_shared,
-                                        "vector run merge failed",
+                                        format!("automatic segment compaction failed: {error}"),
                                     );
-                                    reschedule = false;
+                                }
+                                if result.is_ok() {
+                                    let after = segment_bytes(&maintenance_shared);
+                                    maintenance_shared
+                                        .automatic_compaction_count
+                                        .fetch_add(1, AtomicOrdering::Relaxed);
+                                    maintenance_shared
+                                        .automatic_compaction_nanos
+                                        .fetch_add(nanos, AtomicOrdering::Relaxed);
+                                    maintenance_shared
+                                        .automatic_compaction_bytes_reclaimed
+                                        .fetch_add(
+                                            before.saturating_sub(after),
+                                            AtomicOrdering::Relaxed,
+                                        );
+                                } else {
+                                    maintenance_shared
+                                        .automatic_compaction_failures
+                                        .fetch_add(1, AtomicOrdering::Relaxed);
+                                }
+                            }
+                            let mut auto =
+                                maintenance_shared.auto_compaction_state.lock_unpoisoned();
+                            auto.scheduled = false;
+                            if should_run {
+                                auto.last_attempt = Some(Instant::now());
+                            }
+                        }
+                        MaintenanceJob::CompactPrimaryRuns => {
+                            let mut failed = false;
+                            while primary_compaction_needed(&maintenance_shared) {
+                                if let Err(error) = compact_one_primary_level(&maintenance_shared) {
+                                    record_maintenance_error(
+                                        &maintenance_shared,
+                                        format!("primary run compaction failed: {error}"),
+                                    );
+                                    failed = true;
                                     maintenance_shared
                                         .index_maintenance_failures
                                         .fetch_add(1, AtomicOrdering::Relaxed);
                                     break;
                                 }
                             }
+                            maintenance_shared
+                                .primary_compaction_scheduled
+                                .store(false, AtomicOrdering::Release);
+                            if !failed {
+                                maybe_schedule_primary_compaction(&maintenance_shared);
+                            }
                         }
-                        maintenance_shared
-                            .vector_merge_scheduled
-                            .store(false, AtomicOrdering::Release);
-                        if reschedule {
-                            maybe_schedule_vector_merge(&maintenance_shared);
+                        MaintenanceJob::CompactSecondaryRuns => {
+                            let mut failed = false;
+                            while secondary_compaction_needed(&maintenance_shared) {
+                                if let Err(error) = compact_one_secondary_level(&maintenance_shared)
+                                {
+                                    record_maintenance_error(
+                                        &maintenance_shared,
+                                        format!("secondary run compaction failed: {error}"),
+                                    );
+                                    failed = true;
+                                    maintenance_shared
+                                        .index_maintenance_failures
+                                        .fetch_add(1, AtomicOrdering::Relaxed);
+                                    break;
+                                }
+                            }
+                            maintenance_shared
+                                .secondary_compaction_scheduled
+                                .store(false, AtomicOrdering::Release);
+                            if !failed {
+                                maybe_schedule_secondary_compaction(&maintenance_shared);
+                            }
+                        }
+                        MaintenanceJob::CompactTextRuns => {
+                            let mut failed = false;
+                            while text_compaction_needed(&maintenance_shared) {
+                                if let Err(error) = compact_one_text_level(&maintenance_shared) {
+                                    record_maintenance_error(
+                                        &maintenance_shared,
+                                        format!("text run compaction failed: {error}"),
+                                    );
+                                    failed = true;
+                                    maintenance_shared
+                                        .index_maintenance_failures
+                                        .fetch_add(1, AtomicOrdering::Relaxed);
+                                    break;
+                                }
+                            }
+                            maintenance_shared
+                                .text_compaction_scheduled
+                                .store(false, AtomicOrdering::Release);
+                            if !failed {
+                                maybe_schedule_text_compaction(&maintenance_shared);
+                            }
+                        }
+                        MaintenanceJob::MergeVectorRuns => {
+                            // A merge that made no progress (the run set changed
+                            // under it) is not retried in a loop; the next
+                            // publication schedules it again.
+                            let mut reschedule = true;
+                            while vector_merge_needed(&maintenance_shared) {
+                                match merge_one_vector_run_group(&maintenance_shared) {
+                                    Ok(true) => {}
+                                    Ok(false) => {
+                                        reschedule = false;
+                                        break;
+                                    }
+                                    Err(error) => {
+                                        record_maintenance_error(
+                                            &maintenance_shared,
+                                            format!("vector run merge failed: {error}"),
+                                        );
+                                        reschedule = false;
+                                        maintenance_shared
+                                            .index_maintenance_failures
+                                            .fetch_add(1, AtomicOrdering::Relaxed);
+                                        break;
+                                    }
+                                }
+                            }
+                            maintenance_shared
+                                .vector_merge_scheduled
+                                .store(false, AtomicOrdering::Release);
+                            if reschedule {
+                                maybe_schedule_vector_merge(&maintenance_shared);
+                            }
                         }
                     }
+                }));
+                // A panic is contained to its job: the worker keeps serving
+                // later ones instead of silently stopping all maintenance.
+                if let Err(panic) = job_outcome {
+                    reset_after_maintenance_panic(
+                        &maintenance_shared,
+                        &panic_message(panic.as_ref()),
+                    );
                 }
             }
         }));
         maintenance_shared
             .maintenance_worker_alive
             .store(false, AtomicOrdering::Release);
-        if outcome.is_err() {
-            record_maintenance_error(&maintenance_shared, "maintenance worker panicked");
-            maintenance_shared
-                .index_maintenance_failures
-                .fetch_add(1, AtomicOrdering::Relaxed);
-            maintenance_shared
-                .primary_compaction_scheduled
-                .store(false, AtomicOrdering::Release);
-            maintenance_shared
-                .secondary_compaction_scheduled
-                .store(false, AtomicOrdering::Release);
-            maintenance_shared
-                .text_compaction_scheduled
-                .store(false, AtomicOrdering::Release);
-            maintenance_shared
-                .auto_compaction_state
-                .lock()
-                .unwrap()
-                .scheduled = false;
+        if let Err(panic) = outcome {
+            reset_after_maintenance_panic(&maintenance_shared, &panic_message(panic.as_ref()));
         }
     });
 
     let (checkpoint_tx, checkpoint_rx) = mpsc::channel::<FrozenCheckpointJob>();
-    *shared.checkpoint_tx.lock().unwrap() = Some(checkpoint_tx);
+    *shared.checkpoint_tx.lock_unpoisoned() = Some(checkpoint_tx);
     let checkpoint_shared = shared.clone();
     let checkpoint_handle = std::thread::spawn(move || {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             while let Ok(job) = checkpoint_rx.recv() {
-                let result = flush_frozen_checkpoint(&checkpoint_shared, job);
-                let mut status = checkpoint_shared.background_checkpoint.lock().unwrap();
+                // A panic is contained to its job so the worker keeps
+                // serving: a dead worker would silently stop checkpoints.
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    checkpoint_shared.faults.panic_point("checkpoint_job");
+                    flush_frozen_checkpoint(&checkpoint_shared, job)
+                }))
+                .unwrap_or_else(|panic| {
+                    let message = format!(
+                        "background checkpoint panicked: {}",
+                        panic_message(panic.as_ref())
+                    );
+                    // Its publication may have stopped half way.
+                    fence_writes(&checkpoint_shared, message.clone());
+                    let _ = catch_unwind(AssertUnwindSafe(|| {
+                        thaw_frozen_checkpoint(&checkpoint_shared)
+                    }));
+                    Err(Error::Io(std::io::Error::other(message)))
+                });
+                if let Err(error) = &result {
+                    checkpoint_shared
+                        .stability
+                        .checkpoint_failures
+                        .fetch_add(1, AtomicOrdering::Relaxed);
+                    record_maintenance_error(
+                        &checkpoint_shared,
+                        format!("background checkpoint failed: {error}"),
+                    );
+                }
+                let mut status = checkpoint_shared
+                    .background_checkpoint
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
                 status.running = false;
                 status.commit_unknown = matches!(&result, Err(Error::CommitUnknown(_)));
                 status.last_error = result.err().map(|error| error.to_string());
@@ -4567,13 +4900,28 @@ fn finish_db(shared: Arc<Shared>) -> Db {
     });
 
     let (derived_tx, derived_rx) = mpsc::channel::<DerivedCheckpointJob>();
-    *shared.derived_tx.lock().unwrap() = Some(derived_tx);
+    *shared.derived_tx.lock_unpoisoned() = Some(derived_tx);
     let derived_shared = shared.clone();
     let derived_handle = std::thread::spawn(move || {
         let outcome = catch_unwind(AssertUnwindSafe(|| {
             while let Ok(job) = derived_rx.recv() {
                 let started = Instant::now();
-                let result = flush_frozen_derived(&derived_shared, job);
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    derived_shared.faults.panic_point("derived_job");
+                    flush_frozen_derived(&derived_shared, job)
+                }))
+                .unwrap_or_else(|panic| {
+                    Err(Error::Io(std::io::Error::other(format!(
+                        "background derived-index publication panicked: {}",
+                        panic_message(panic.as_ref())
+                    ))))
+                });
+                if let Err(error) = &result {
+                    record_maintenance_error(
+                        &derived_shared,
+                        format!("derived index publication failed: {error}"),
+                    );
+                }
                 if result.is_err() {
                     // The failed job no longer owns its maintenance permit,
                     // but its frozen generation remains queryable for retry.
@@ -4598,7 +4946,10 @@ fn finish_db(shared: Arc<Shared>) -> Db {
                         AtomicOrdering::Relaxed,
                     );
                 }
-                let mut status = derived_shared.background_derived.lock().unwrap();
+                let mut status = derived_shared
+                    .background_derived
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner());
                 status.running = false;
                 status.last_error = result.err().map(|error| error.to_string());
                 if status.last_error.is_some() {
@@ -4660,14 +5011,27 @@ fn finish_db(shared: Arc<Shared>) -> Db {
                             continue;
                         }
                     };
-                    match pending.sync() {
+                    let synced = if timer_shared.faults.fail("timer_wal_sync") {
+                        Err(std::io::Error::other("injected WAL sync failure"))
+                    } else {
+                        pending.sync()
+                    };
+                    match synced {
                         Ok(()) => {
                             let mut cs = timer_shared.commit.lock();
                             if let Some(wal) = cs.wal.as_mut() {
                                 wal.finish_unlocked_sync(&pending);
                             }
                         }
-                        Err(error) => fence_after_wal_sync_failure(&timer_shared, &error),
+                        Err(error) => {
+                            fence_after_wal_sync_failure(&timer_shared, &error);
+                            // Commits that passed the fence check before it
+                            // was raised must not append behind the failure.
+                            let mut cs = timer_shared.commit.lock();
+                            if let Some(wal) = cs.wal.as_mut() {
+                                wal.poison_after_sync_failure(&error);
+                            }
+                        }
                     }
                 }
             })
@@ -4708,7 +5072,7 @@ fn cleanup_derived_pending_files(dir: &Path) {
 
 impl Db {
     pub(crate) fn acquire_ddl_guard(&self) -> MutexGuard<'_, ()> {
-        self.shared.ddl.lock().unwrap()
+        self.shared.ddl.lock_unpoisoned()
     }
 
     pub fn create(path: impl AsRef<Path>) -> Result<Db> {
@@ -4818,6 +5182,8 @@ impl Db {
             dir,
             opts: opts.clone(),
             memory_governor,
+            faults: crate::fault::Faults::from_env(),
+            stability: StabilityCounters::default(),
             _lock_file: lock_file,
             state: crate::lock_probe::ProbedRwLock::new(
                 State {
@@ -5056,6 +5422,7 @@ impl Db {
             fs::create_dir_all(dir.join(BLOBS_DIR))?;
             cleanup_blob_staging(&dir);
             cleanup_wal_bridge_staging(&dir);
+            cleanup_stale_temporaries(&dir, opts.memory.spill_directory.as_deref());
             cleanup_orphans(&dir, &manifest)?;
             cleanup_orphan_vidx(&dir, &catalog);
             cleanup_orphan_sidx(&dir, &catalog);
@@ -5375,6 +5742,26 @@ impl Db {
             }
             active_wal_id = replay_wal_id;
             if !clean {
+                // A torn tail with successors is accepted only while every
+                // successor is empty: they were reserved by a checkpoint
+                // that never synced this WAL. Resume in the last of them, as
+                // a clean chain does. Staying here left them on disk and
+                // every later checkpoint failed trying to create them again.
+                if !ro {
+                    while let Some(next) = active_wal_id.checked_add(1) {
+                        let successor = wal_path(&dir, next);
+                        match fs::metadata(&successor) {
+                            Ok(meta) if meta.len() == 0 => active_wal_id = next,
+                            Ok(_) => {
+                                return Err(Error::Corrupt(format!(
+                                    "WAL {replay_wal_id} ends in an incomplete record but its successor {next} holds commits"
+                                )));
+                            }
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+                }
                 break;
             }
             let Some(next) = replay_wal_id.checked_add(1) else {
@@ -5478,9 +5865,15 @@ impl Db {
                     .map(TextIdx::delta_memory_bytes)
                     .sum::<usize>(),
             );
-        if retained_index_bytes > opts.memory.index_delta_pool_bytes {
+        // The replayed state is already resident: refusing now saves no
+        // memory. A writable handle opens over the pool and consolidates at
+        // once (below). At runtime a frozen generation lives outside the
+        // pool, so a crash during a slow checkpoint can leave about twice the
+        // pool to replay; that must not make the database unopenable.
+        let recovery_overdraft = retained_index_bytes > opts.memory.index_delta_pool_bytes;
+        if recovery_overdraft && ro {
             return Err(Error::MemoryLimit(format!(
-                "opening retained an estimated {retained_index_bytes} index-delta bytes, exceeding memory.index_delta_pool_bytes ({}); open writable with a larger pool to consolidate recovery state",
+                "opening retained an estimated {retained_index_bytes} index-delta bytes, exceeding memory.index_delta_pool_bytes ({}); open writable to consolidate recovery state",
                 opts.memory.index_delta_pool_bytes
             )));
         }
@@ -5521,6 +5914,8 @@ impl Db {
             dir,
             opts: opts.clone(),
             memory_governor,
+            faults: crate::fault::Faults::from_env(),
+            stability: StabilityCounters::default(),
             _lock_file: lock_file,
             state: crate::lock_probe::ProbedRwLock::new(
                 State {
@@ -5699,7 +6094,7 @@ impl Db {
         }));
         {
             let st = db.shared.state.read().unwrap();
-            *db.shared.published_schemas.write().unwrap() = st.schemas.clone();
+            *db.shared.published_schemas.write_unpoisoned() = st.schemas.clone();
         }
         if let Some(intent) = pending_ddl {
             db.apply_ddl(&intent)?;
@@ -5717,6 +6112,9 @@ impl Db {
             db.apply_ddl(&intent)?;
             DdlIntent::clear(&db.shared.dir)?;
             db.finish_ddl_recovery()?;
+        }
+        if recovery_overdraft {
+            db.checkpoint()?;
         }
         refresh_compaction_debt(&db.shared);
         maybe_schedule_auto_compaction(&db.shared);
@@ -5743,7 +6141,8 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let _ddl = self.shared.ddl.lock().unwrap();
+        let _ddl = self.shared.ddl.lock_unpoisoned();
+        self.shared.faults.panic_point("ddl_locked");
         schema.validate()?;
         // Tables made from here on are keyed by their declared `id`. Older
         // ones keep the ULID keys their rows are stored under until a
@@ -5920,9 +6319,8 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let _ddl = self.shared.ddl.lock().unwrap();
-        let mut cs = lock_commit_for_maintenance(&self.shared)?;
-        let _memory = Self::acquire_maintenance_memory(&self.shared);
+        let _ddl = self.shared.ddl.lock_unpoisoned();
+        let (mut cs, _memory) = lock_commit_with_maintenance_lease(&self.shared)?;
         let mut st = self.shared.state.write().unwrap();
         {
             let schema = st
@@ -6069,9 +6467,8 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let _ddl = self.shared.ddl.lock().unwrap();
-        let mut cs = lock_commit_for_maintenance(&self.shared)?;
-        let _memory = Self::acquire_maintenance_memory(&self.shared);
+        let _ddl = self.shared.ddl.lock_unpoisoned();
+        let (mut cs, _memory) = lock_commit_with_maintenance_lease(&self.shared)?;
         let mut st = self.shared.state.write().unwrap();
         {
             let schema = st
@@ -6103,27 +6500,21 @@ impl Db {
             mode: opts.mode,
             quantized: opts.quantized,
         };
-        let mut vidx = VecIdx::new(def.clone());
-        let projection = RowProjection::all(st.catalog.table(table));
-        st.index.visit_table(table, None, |id, versions| {
-            if let Some(last) = versions.last() {
-                if !last.is_tombstone() {
-                    let rec =
-                        read_record_kind_keep(&st.blobs, &st.readers, &last.kind, &projection)?;
-                    if let Some(Value::Vector(v)) = rec.get(column) {
-                        vidx.insert(id, v);
-                        if vidx.delta_memory_bytes()
-                            > self.shared.opts.memory.maintenance_pool_bytes
-                        {
-                            return Err(Error::MemoryLimit(format!(
-                                "building vector index {table}.{column} exceeds memory.maintenance_pool_bytes"
-                            )));
-                        }
-                    }
-                }
-            }
-            Ok(true)
-        })?;
+        // Durable runs are written before the catalog names the index: a
+        // failure leaves orphan files the next open removes, never a catalog
+        // entry without its index. Only the indexed column is decoded.
+        let vidx = build_vector_index_runs(
+            &self.shared.dir,
+            &st.blobs,
+            st.catalog
+                .table(table)
+                .ok_or_else(|| Error::TableNotFound(table.into()))?,
+            &def,
+            &st.index,
+            &st.readers,
+            self.shared.opts.memory.maintenance_pool_bytes,
+            st.committed_version,
+        )?;
         let mut next_catalog = st.catalog.clone();
         next_catalog
             .table_mut(table)
@@ -6132,50 +6523,10 @@ impl Db {
             .push(def);
         let publication_error =
             publish_catalog_generation_locked(&self.shared, &mut cs, &mut st, next_catalog)?;
-        let def = st
-            .catalog
-            .table(table)
-            .and_then(|schema| {
-                schema
-                    .vector_indexes
-                    .iter()
-                    .find(|def| def.column == column)
-            })
-            .expect("vector definition just inserted")
-            .clone();
-        if vidx.total_len() == 0 {
-            // Keep a brand-new empty graph mutable so subsequent inserts are
-            // included in its first durable base at close/consolidation.
-            st.vector
-                .insert((table.into(), column.into()), IndexCell::new(vidx));
-            return publication_error.map_or(Ok(()), Err);
-        }
-        let post_publish = (|| -> Result<()> {
-            let path = vidx_path(&self.shared.dir, table, column);
-            let tmp = path.with_extension("vidx.tmp");
-            vidx.dump_file(&tmp, table, column, &def, st.committed_version)?;
-            fs::rename(&tmp, &path)?;
-            fsync_dir(&self.shared.dir.join(VECTORS_DIR))?;
-            let (mut mapped, _) = VecIdx::load_mmap_file(&path, table, column, &def)?;
-            publish_vector_manifest(
-                &self.shared.dir,
-                table,
-                column,
-                st.committed_version,
-                &mut mapped,
-            )?;
-            cleanup_vector_run_orphans(&self.shared.dir, table, column, &mapped);
-            st.vector
-                .insert((table.into(), column.into()), IndexCell::new(mapped));
-            Ok(())
-        })();
-        if let Err(error) = post_publish {
-            fence_writes(
-                &self.shared,
-                format!("catalog published for {table}.{column}, but vector index setup failed: {error}"),
-            );
-            return Err(error);
-        }
+        // An empty graph stays mutable so subsequent inserts are included in
+        // its first durable base at close/consolidation.
+        st.vector
+            .insert((table.into(), column.into()), IndexCell::new(vidx));
         publication_error.map_or(Ok(()), Err)
     }
 
@@ -6185,9 +6536,8 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let _ddl = self.shared.ddl.lock().unwrap();
-        let mut cs = lock_commit_for_maintenance(&self.shared)?;
-        let _memory = Self::acquire_maintenance_memory(&self.shared);
+        let _ddl = self.shared.ddl.lock_unpoisoned();
+        let (mut cs, _memory) = lock_commit_with_maintenance_lease(&self.shared)?;
         let mut st = self.shared.state.write().unwrap();
         {
             let schema = st
@@ -6317,7 +6667,7 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let _ddl = self.shared.ddl.lock().unwrap();
+        let _ddl = self.shared.ddl.lock_unpoisoned();
         let mut cs = lock_commit_for_maintenance(&self.shared)?;
         let mut st = self.shared.state.write().unwrap();
         let schema = st
@@ -6381,7 +6731,7 @@ impl Db {
         // Keep the base inode: a later delta publication may safely reference
         // it while table epochs filter the now-unreachable keys.
         {
-            let mut auto = self.shared.auto_compaction_state.lock().unwrap();
+            let mut auto = self.shared.auto_compaction_state.lock_unpoisoned();
             auto.debt_operations = auto.debt_operations.saturating_add(dropped_rows);
         }
         refresh_compaction_debt(&self.shared);
@@ -6400,7 +6750,7 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let _ddl = self.shared.ddl.lock().unwrap();
+        let _ddl = self.shared.ddl.lock_unpoisoned();
         let mut cs = lock_commit_for_maintenance(&self.shared)?;
         let mut st = self.shared.state.write().unwrap();
         let schema = st
@@ -6473,7 +6823,7 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let _ddl = self.shared.ddl.lock().unwrap();
+        let _ddl = self.shared.ddl.lock_unpoisoned();
         let mut cs = lock_commit_for_maintenance(&self.shared)?;
         let mut st = self.shared.state.write().unwrap();
         let schema = st
@@ -6580,7 +6930,7 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let _ddl = self.shared.ddl.lock().unwrap();
+        let _ddl = self.shared.ddl.lock_unpoisoned();
         column.validate()?;
         {
             let st = self.shared.state.read().unwrap();
@@ -6655,7 +7005,7 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let _ddl = self.shared.ddl.lock().unwrap();
+        let _ddl = self.shared.ddl.lock_unpoisoned();
         {
             let st = self.shared.state.read().unwrap();
             let schema = st
@@ -6707,7 +7057,7 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let _ddl = self.shared.ddl.lock().unwrap();
+        let _ddl = self.shared.ddl.lock_unpoisoned();
         {
             let st = self.shared.state.read().unwrap();
             if st.catalog.table(table).is_none() {
@@ -6750,7 +7100,7 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let _ddl = self.shared.ddl.lock().unwrap();
+        let _ddl = self.shared.ddl.lock_unpoisoned();
         {
             let st = self.shared.state.read().unwrap();
             let schema = st
@@ -7051,8 +7401,7 @@ impl Db {
     /// catalog no longer owns and rebuild every derived index from canonical
     /// data.
     fn finish_ddl_recovery(&self) -> Result<()> {
-        let mut cs = lock_commit_for_maintenance(&self.shared)?;
-        let _memory = Self::acquire_maintenance_memory(&self.shared);
+        let (mut cs, _memory) = lock_commit_with_maintenance_lease(&self.shared)?;
         // `apply_ddl` has already completed the idempotent data/catalog step.
         // Drain any batched backfill writes, then publish/remap their derived
         // deltas instead of materializing the complete primary directory.
@@ -7455,6 +7804,9 @@ impl Db {
         let mut key = Vec::new();
         let mut view = directory.view(table, &mut key);
         loop {
+            // A selective filter escalates to near-complete walks of every
+            // run, each candidate decoded: honour the statement deadline.
+            crate::query_control::check_current()?;
             let mut hits: Vec<VectorHit> = Vec::with_capacity(top_k);
             for (id, distance) in raw {
                 let Some(entry) = view
@@ -7511,7 +7863,7 @@ impl Db {
     /// whose exposed state is a prefix of the committed one: check it before
     /// treating an `--read-only` export as a complete copy.
     pub fn recovery_warnings(&self) -> Vec<String> {
-        self.shared.recovery_warnings.lock().unwrap().clone()
+        self.shared.recovery_warnings.lock_unpoisoned().clone()
     }
 
     pub fn tables(&self) -> Vec<String> {
@@ -7523,8 +7875,7 @@ impl Db {
     pub fn table_schema(&self, table: &str) -> Option<Arc<TableSchema>> {
         self.shared
             .published_schemas
-            .read()
-            .unwrap()
+            .read_unpoisoned()
             .get(table)
             .cloned()
     }
@@ -7879,8 +8230,7 @@ impl Db {
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let mut cs = lock_commit_for_maintenance(&self.shared)?;
-        let _memory = Self::acquire_maintenance_memory(&self.shared);
+        let (mut cs, _memory) = lock_commit_with_maintenance_lease(&self.shared)?;
 
         // Start from an empty mutable generation. This preserves earlier WAL
         // commits before the direct-manifest publication below.
@@ -8138,7 +8488,7 @@ impl Db {
             st.table_high_ids.insert(table.to_owned(), final_id);
         }
         if let Some(final_ulid) = final_ulid {
-            let mut previous = self.shared.last_generated_id.lock().unwrap();
+            let mut previous = self.shared.last_generated_id.lock_unpoisoned();
             *previous = (*previous).max(final_ulid);
         }
         let publication_error =
@@ -8386,6 +8736,30 @@ impl Db {
             filter,
             keep,
             false,
+        )
+    }
+
+    /// `scan_batch_at_filtered_unbudgeted` that also returns each row's
+    /// physical id (`ScanBatch::ids`), for statements that write the rows.
+    pub(crate) fn scan_batch_at_filtered_ids_unbudgeted(
+        &self,
+        snapshot: &Snapshot,
+        table: &str,
+        after_id: Option<&str>,
+        limit: usize,
+        filter: Option<&ScanFilter>,
+    ) -> Result<ScanBatch> {
+        self.validate_snapshot_owner(snapshot)?;
+        reads::shared_scan_batch(
+            &self.shared,
+            table,
+            snapshot.version,
+            after_id,
+            limit,
+            None,
+            filter,
+            None,
+            true,
         )
     }
 
@@ -9132,19 +9506,24 @@ impl Db {
         // commits may proceed against the active generation while this method
         // remains a barrier for everything committed before its freeze.
         let primary_scheduled = {
-            let mut cs = lock_commit_for_maintenance(&self.shared)?;
+            let (mut cs, memory) = lock_commit_with_maintenance_lease(&self.shared)?;
+            self.shared.faults.pause_point("checkpoint_commit_locked");
             wait_vector_indexing_shared(&self.shared)?;
-            let memory = Self::acquire_maintenance_memory(&self.shared);
-            schedule_frozen_checkpoint(&self.shared, &mut cs, memory)?
+            let scheduled = schedule_frozen_checkpoint(&self.shared, &mut cs, memory)?;
+            if !scheduled && !self.shared.state.read().unwrap().index.delta.is_empty() {
+                // The background worker could not take the job. Never report
+                // a checkpoint that did not happen: do it here instead.
+                checkpoint_measured(&self.shared, &mut cs)?;
+            }
+            scheduled
         };
         if primary_scheduled {
             wait_for_background_checkpoint(&self.shared)?;
         }
 
         let derived_scheduled = {
-            let cs = lock_commit_for_maintenance(&self.shared)?;
+            let (cs, memory) = lock_commit_with_maintenance_lease(&self.shared)?;
             wait_vector_indexing_shared(&self.shared)?;
-            let memory = Self::acquire_maintenance_memory(&self.shared);
             let scheduled = schedule_frozen_derived(&self.shared, memory)?;
             drop(cs);
             scheduled
@@ -9157,10 +9536,18 @@ impl Db {
         Ok(())
     }
 
+    /// The fault points of this handle. Test builds and the
+    /// `fault-injection` feature only.
+    #[cfg(any(test, feature = "fault-injection"))]
+    #[doc(hidden)]
+    pub fn faults(&self) -> &crate::fault::Faults {
+        &self.shared.faults
+    }
+
     /// Cumulative checkpoint count and wall time for this open handle.
     pub fn maintenance_stats(&self) -> MaintenanceStats {
         let (compaction_debt_operations, estimated_reclaimable_bytes) = {
-            let auto = self.shared.auto_compaction_state.lock().unwrap();
+            let auto = self.shared.auto_compaction_state.lock_unpoisoned();
             (auto.debt_operations, auto.estimated_reclaimable_bytes)
         };
         let (segments, primary_runs, secondary_runs, text_runs, vector_runs, vector_metadata) = {
@@ -9429,7 +9816,60 @@ impl Db {
                 .shared
                 .derived_delta_size_walks
                 .load(AtomicOrdering::Relaxed),
+            blob_gc_aborted: self
+                .shared
+                .stability
+                .blob_gc_aborted
+                .load(AtomicOrdering::Relaxed),
+            checkpoint_failures: self
+                .shared
+                .stability
+                .checkpoint_failures
+                .load(AtomicOrdering::Relaxed),
+            maintenance_panics: self
+                .shared
+                .stability
+                .maintenance_panics
+                .load(AtomicOrdering::Relaxed),
         }
+    }
+
+    /// Estimated resident bytes of the unpublished equality-index overlays
+    /// (additions and tombstones) of `table`. Diagnostic: exposed so tests
+    /// can bound tombstone growth without timing anything.
+    #[doc(hidden)]
+    pub fn secondary_delta_bytes(&self, table: &str) -> usize {
+        let state = self.shared.state.read().unwrap();
+        state
+            .secondary
+            .iter()
+            .filter(|(key, _)| key.0 == table)
+            .map(|(_, index)| index.delta_memory_bytes())
+            .sum()
+    }
+
+    /// Why writes are refused until the database is reopened, or `None`
+    /// while it is writable. Set after a failed WAL sync, an uncertain
+    /// publication or an internal panic; reopening re-validates the WAL.
+    /// A supervisor can poll this and restart the process.
+    pub fn write_fence(&self) -> Option<String> {
+        if self.shared.opts.read_only {
+            return None;
+        }
+        match ensure_canonical_writable(&self.shared) {
+            Ok(()) => None,
+            Err(error) => Some(error.to_string()),
+        }
+    }
+
+    /// The most recent background maintenance failure of this handle, with
+    /// its real cause (for example `No space left on device`), or `None`.
+    pub fn last_maintenance_error(&self) -> Option<String> {
+        self.shared
+            .maintenance_worker_error
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .clone()
     }
 
     /// Wait until every currently eligible background merge of vector runs
@@ -9632,6 +10072,7 @@ impl Db {
 
     /// Exclusive maintenance with the whole pool reserved; waits for both.
     fn acquire_maintenance_memory(shared: &Arc<Shared>) -> MaintenanceLease {
+        assert_commit_not_held("the maintenance pool");
         let serial = shared.maintenance_serial.acquire();
         let memory = shared.memory_governor.acquire(
             MemoryPool::Maintenance,
@@ -9646,6 +10087,7 @@ impl Db {
 
 /// Exclusive maintenance for a frozen heap of `bytes`: waits only for the
 /// serial exclusion, never for pool capacity (see [`MaintenanceLease`]).
+#[cfg(test)]
 fn acquire_frozen_lease(shared: &Arc<Shared>, bytes: usize) -> MaintenanceLease {
     let serial = shared.maintenance_serial.acquire();
     let memory = shared
@@ -9694,7 +10136,12 @@ impl Db {
     /// Wait until a queued/running automatic compaction finishes. Primarily
     /// useful for graceful shutdown, tests, and maintenance observability.
     pub fn wait_for_automatic_compaction(&self) -> Result<()> {
-        while self.shared.auto_compaction_state.lock().unwrap().scheduled {
+        while self
+            .shared
+            .auto_compaction_state
+            .lock_unpoisoned()
+            .scheduled
+        {
             if !self
                 .shared
                 .maintenance_worker_alive
@@ -9728,8 +10175,7 @@ impl Db {
         if shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
-        let mut cs = lock_commit_for_maintenance(shared)?;
-        let _memory = Self::acquire_maintenance_memory(shared);
+        let (mut cs, _memory) = lock_commit_with_maintenance_lease(shared)?;
         // Drain the WAL first so every record lives in a segment: the rewrite
         // below is the only thing that then has to be transformed.
         checkpoint_measured(shared, &mut cs)?;
@@ -9761,14 +10207,24 @@ impl Db {
             (st.committed_version, st.next_segment_id, tables)
         };
         let work_budget = (shared.opts.memory.maintenance_pool_bytes / 3).max(1);
+        ensure_space_for_rewrite(shared)?;
         let seg_path = shared
             .dir
             .join(SEGMENTS_DIR)
             .join(segment_file_name(seg_id));
         let raw_segment = File::create(&seg_path)?;
-        let mut segment = BufWriter::with_capacity(work_budget.min(1024 * 1024), raw_segment);
         let primary_path = primary_index_path(&shared.dir);
         let primary_tmp = primary_path.with_extension("pidx.tmp");
+        let blob_refs_path = shared.dir.join(INDEXES_DIR).join("blob-gc.refs.tmp");
+        // On any error before publication the partial output (which can be
+        // as large as the database) is removed at once, instead of holding a
+        // full disk until the next open.
+        let mut partial_output = RemoveOnDrop::new(vec![
+            seg_path.clone(),
+            primary_tmp.clone(),
+            blob_refs_path.clone(),
+        ]);
+        let mut segment = BufWriter::with_capacity(work_budget.min(1024 * 1024), raw_segment);
         let temp_dir = shared
             .opts
             .memory
@@ -9776,7 +10232,6 @@ impl Db {
             .clone()
             .unwrap_or_else(|| shared.dir.join(INDEXES_DIR).join("tmp"));
         let mut primary_writer = ExternalPagedWriter::new(&primary_tmp, &temp_dir, 0, work_budget)?;
-        let blob_refs_path = shared.dir.join(INDEXES_DIR).join("blob-gc.refs.tmp");
         let mut blob_refs_writer =
             ExternalPagedWriter::new(&blob_refs_path, &temp_dir, committed_version, work_budget)?;
         let mut segment_position = 0u64;
@@ -9784,10 +10239,19 @@ impl Db {
         let mut encoded = Vec::new();
         let mut new_high_ids = HashMap::<String, String>::new();
         let mut new_segment_superseded = false;
+        // Only the background policy's plain compaction stops for a close;
+        // an explicit call or a DDL rewrite cannot overlap one (it borrows
+        // the handle being dropped).
+        let cancellable = !rw.is_ddl();
 
         {
             let st = shared.state.read().unwrap();
             for table in std::mem::take(&mut source_tables) {
+                if cancellable && shared.stability.closing.load(AtomicOrdering::Relaxed) {
+                    return Err(Error::Io(std::io::Error::other(
+                        "compaction cancelled: the database is closing",
+                    )));
+                }
                 let owner = st.catalog.table(&table).or(match *rw {
                     Rewrite::RenameTable { from, to } if to == table => st.catalog.table(from),
                     _ => None,
@@ -9810,6 +10274,13 @@ impl Db {
                     .flatten();
                 let mut rekeyed = String::new();
                 st.index.visit_table(&table, None, |id, versions| {
+                    if cancellable && shared.stability.closing.load(AtomicOrdering::Relaxed) {
+                        // Nothing is published yet; the partial output is
+                        // removed on the way out.
+                        return Err(Error::Io(std::io::Error::other(
+                            "compaction cancelled: the database is closing",
+                        )));
+                    }
                     let mut keep_versions = BTreeSet::new();
                     for &watermark in &watermarks {
                         if let Some(version) = versions
@@ -9906,6 +10377,16 @@ impl Db {
                 })?;
             }
         }
+        if shared.faults.fail("compaction_mid_copy") {
+            return Err(Error::Io(std::io::Error::other(
+                "injected failure while writing the compacted segment",
+            )));
+        }
+        if cancellable && shared.stability.closing.load(AtomicOrdering::Acquire) {
+            return Err(Error::Io(std::io::Error::other(
+                "compaction cancelled: the database is closing",
+            )));
+        }
         segment.flush()?;
         let segment_file = segment
             .into_inner()
@@ -9958,6 +10439,10 @@ impl Db {
             new_catalog.save(&shared.dir.join(CATALOG_FILE))?;
         }
 
+        // From here the new segment may become referenced: an error past this
+        // point leaves it to the open-time orphan sweep, which consults the
+        // manifest actually on disk.
+        partial_output.keep(&seg_path);
         // The manifest atomically publishes both transformed data and schema.
         let manifest_outcome = Manifest {
             format_version: FORMAT_VERSION,
@@ -10015,14 +10500,20 @@ impl Db {
             st.readers = Arc::new(new_readers);
             st.segments = new_segments;
             st.next_segment_id = seg_id + 1;
+            // Derived indexes are logical (keyed by id, not by segment
+            // position), and a plain compaction changes no row, so they stay
+            // in place and searches keep working during and after it. Only
+            // a DDL rewrite renames what they are keyed by.
             if rw.is_ddl() {
                 st.secondary.clear();
+                st.vector.clear();
+                st.text.clear();
             }
-            st.vector.clear();
-            st.text.clear();
         }
         let publication_error =
             publication_sync_error(shared, "compaction manifest", manifest_outcome);
+        // The new canonical generation is live; derived indexes are next.
+        shared.faults.pause_point("compaction_before_derived");
         if let Some(error) = primary_publish_error {
             if publication_error.is_none() {
                 fence_writes(
@@ -10034,16 +10525,31 @@ impl Db {
             }
             return Err(publication_error.unwrap_or(error));
         }
-        if let Err(error) = rebuild_derived_indexes_after_rewrite(shared, rw.is_ddl()) {
-            if publication_error.is_none() {
-                fence_writes(
-                    shared,
-                    format!(
-                        "canonical rewrite published but derived index rebuild failed: {error}"
-                    ),
-                );
+        if rw.is_ddl() {
+            if let Err(error) = rebuild_derived_indexes_after_rewrite(shared, true) {
+                if publication_error.is_none() {
+                    fence_writes(
+                        shared,
+                        format!(
+                            "canonical rewrite published but derived index rebuild failed: {error}"
+                        ),
+                    );
+                }
+                return Err(publication_error.unwrap_or(error));
             }
-            return Err(publication_error.unwrap_or(error));
+        } else if let Err(error) = consolidate_derived_indexes(shared) {
+            // Publish the current derived state at the compaction's
+            // generation, which recovery requires of a derived run. If that
+            // fails, the runs only fall below the new floor and the next open
+            // rebuilds them from canonical data: nothing canonical is at
+            // stake, so writes are not fenced.
+            shared
+                .index_maintenance_failures
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            record_maintenance_error(
+                shared,
+                format!("derived indexes will be rebuilt on reopen: {error}"),
+            );
         }
         cleanup_primary_run_orphans(&shared.dir);
         let retained = shared.state.read().unwrap().index_delta_memory_bytes();
@@ -10072,20 +10578,32 @@ impl Db {
         // no HashSet proportional to the number of chunks is retained.
         let blobs_dir = shared.dir.join(BLOBS_DIR);
         if publication_error.is_none() {
-            let pending = shared.pending_blob_publications.lock().unwrap();
-            gc_blob_files(&blobs_dir, |stem| {
+            let pending = shared.pending_blob_publications.lock_unpoisoned();
+            let gc = gc_blob_files(&blobs_dir, |stem| {
                 if pending.contains(stem) {
-                    return true;
+                    return Ok(true);
+                }
+                if shared.faults.fail("blob_gc_ref_lookup") {
+                    return Err(Error::Corrupt(
+                        "injected blob reference lookup failure".into(),
+                    ));
                 }
                 let mut found = false;
-                blob_refs_index
-                    .visit_key(stem.as_bytes(), |_| {
-                        found = true;
-                        Ok(false)
-                    })
-                    .map(|()| found)
-                    .unwrap_or(false)
+                blob_refs_index.visit_key(stem.as_bytes(), |_| {
+                    found = true;
+                    Ok(false)
+                })?;
+                Ok(found)
             });
+            if let Err(error) = gc {
+                // The compaction itself is published and correct; only the
+                // space of unreferenced chunks is not reclaimed this time.
+                shared
+                    .stability
+                    .blob_gc_aborted
+                    .fetch_add(1, AtomicOrdering::Relaxed);
+                record_maintenance_error(shared, format!("blob GC abandoned: {error}"));
+            }
         }
         drop(blob_refs_index);
         let _ = fs::remove_file(&blob_refs_path);
@@ -10248,8 +10766,7 @@ impl Txn {
                 let shared_schema = self
                     .shared
                     .published_schemas
-                    .read()
-                    .unwrap()
+                    .read_unpoisoned()
                     .get(table)
                     .cloned()
                     .ok_or_else(|| Error::TableNotFound(table.into()))?;
@@ -10343,7 +10860,7 @@ impl Txn {
 
     /// Record rows handed back to the caller (see `ObservedRows`).
     fn observe<'a>(&self, table: &str, ids: impl ExactSizeIterator<Item = &'a str>) {
-        self.observed.lock().unwrap().mark(table, ids);
+        self.observed.lock_unpoisoned().mark(table, ids);
     }
 
     /// `observe` for rows a statement read without observing and then
@@ -10718,7 +11235,7 @@ impl Txn {
                 record.insert(ID_COLUMN, Value::Text(id.into()));
             }
             if let Ok(explicit) = Ulid::from_string(id) {
-                let mut previous = self.shared.last_generated_id.lock().unwrap();
+                let mut previous = self.shared.last_generated_id.lock_unpoisoned();
                 *previous = (*previous).max(explicit);
             }
             id.to_owned()
@@ -10728,7 +11245,7 @@ impl Txn {
             {
                 match (schema.has_implicit_id(), record.get(ID_COLUMN)) {
                     (true, None) => {
-                        let mut previous = self.shared.last_generated_id.lock().unwrap();
+                        let mut previous = self.shared.last_generated_id.lock_unpoisoned();
                         let candidate = Ulid::new();
                         let next = if candidate > *previous {
                             candidate
@@ -10743,7 +11260,7 @@ impl Txn {
                     (true, Some(Value::Text(s))) if !s.is_empty() => {
                         validate_short_string("record id", s)?;
                         if let Ok(explicit) = Ulid::from_string(s) {
-                            let mut previous = self.shared.last_generated_id.lock().unwrap();
+                            let mut previous = self.shared.last_generated_id.lock_unpoisoned();
                             if explicit > *previous {
                                 *previous = explicit;
                             }
@@ -10759,7 +11276,7 @@ impl Txn {
                     // A table that declares `id` but was written before
                     // identity keying existed still carries ULID keys.
                     (false, _) => {
-                        let mut previous = self.shared.last_generated_id.lock().unwrap();
+                        let mut previous = self.shared.last_generated_id.lock_unpoisoned();
                         let candidate = Ulid::new();
                         let next = if candidate > *previous {
                             candidate
@@ -11253,7 +11770,7 @@ fn compaction_debt_estimate(shared: &Shared, track_retained_snapshots: bool) -> 
     let mut watermarks: Vec<u64> = {
         let snapshots = shared.snapshots.versions();
         if track_retained_snapshots {
-            let mut retained = shared.compaction_retained_snapshots.lock().unwrap();
+            let mut retained = shared.compaction_retained_snapshots.lock_unpoisoned();
             *retained = snapshots.iter().copied().collect();
             shared
                 .compaction_retained_any
@@ -11310,7 +11827,7 @@ fn compaction_debt_estimate(shared: &Shared, track_retained_snapshots: bool) -> 
 
 fn refresh_compaction_debt(shared: &Shared) {
     let (operations, bytes) = compaction_debt_estimate(shared, false);
-    let mut auto = shared.auto_compaction_state.lock().unwrap();
+    let mut auto = shared.auto_compaction_state.lock_unpoisoned();
     auto.debt_operations = auto.debt_operations.max(operations);
     auto.estimated_reclaimable_bytes = bytes;
 }
@@ -11326,14 +11843,17 @@ fn refresh_compaction_debt_if_needed(shared: &Shared) {
 
 fn reset_compaction_debt(shared: &Shared) {
     let (operations, bytes) = compaction_debt_estimate(shared, true);
-    let mut auto = shared.auto_compaction_state.lock().unwrap();
+    let mut auto = shared.auto_compaction_state.lock_unpoisoned();
     auto.debt_operations = operations;
     auto.estimated_reclaimable_bytes = bytes;
 }
 
 fn auto_compaction_needed(shared: &Shared) -> bool {
     let options = &shared.opts.auto_compaction;
-    if shared.opts.read_only || !options.enabled {
+    if shared.opts.read_only
+        || !options.enabled
+        || shared.stability.closing.load(AtomicOrdering::Acquire)
+    {
         return false;
     }
     let (segments, total_bytes) = {
@@ -11343,14 +11863,23 @@ fn auto_compaction_needed(shared: &Shared) -> bool {
             st.segments.iter().map(|segment| segment.len).sum::<u64>(),
         )
     };
-    let auto = shared.auto_compaction_state.lock().unwrap();
+    let auto = shared.auto_compaction_state.lock_unpoisoned();
     if auto
         .last_attempt
         .is_some_and(|last| last.elapsed() < Duration::from_millis(options.min_interval_ms))
     {
         return false;
     }
-    if segments >= options.max_segments {
+    let reclaim_percent = if total_bytes == 0 {
+        0
+    } else {
+        (auto.estimated_reclaimable_bytes as u128 * 100) / total_bytes as u128
+    };
+    if segments >= options.max_segments
+        && (total_bytes <= options.max_segments_rewrite_bytes
+            || reclaim_percent >= 5
+            || segments >= options.max_segments.saturating_mul(16))
+    {
         return true;
     }
     if auto.estimated_reclaimable_bytes >= options.force_reclaim_bytes {
@@ -11359,25 +11888,24 @@ fn auto_compaction_needed(shared: &Shared) -> bool {
     if auto.debt_operations < options.min_obsolete_operations || total_bytes == 0 {
         return false;
     }
-    let ratio = (auto.estimated_reclaimable_bytes as u128 * 100) / total_bytes as u128;
-    ratio >= options.min_reclaim_ratio_percent as u128
+    reclaim_percent >= options.min_reclaim_ratio_percent as u128
 }
 
 fn maybe_schedule_auto_compaction(shared: &Shared) {
     if !auto_compaction_needed(shared) {
         return;
     }
-    let sender = shared.maintenance_tx.lock().unwrap().as_ref().cloned();
+    let sender = shared.maintenance_tx.lock_unpoisoned().as_ref().cloned();
     let Some(sender) = sender else { return };
     {
-        let mut auto = shared.auto_compaction_state.lock().unwrap();
+        let mut auto = shared.auto_compaction_state.lock_unpoisoned();
         if auto.scheduled {
             return;
         }
         auto.scheduled = true;
     }
     if sender.send(MaintenanceJob::Compact).is_err() {
-        shared.auto_compaction_state.lock().unwrap().scheduled = false;
+        shared.auto_compaction_state.lock_unpoisoned().scheduled = false;
     }
 }
 
@@ -11527,6 +12055,132 @@ fn cleanup_orphans(dir: &Path, manifest: &Manifest) -> Result<()> {
     Ok(())
 }
 
+/// Removes the listed files when dropped, except those released with
+/// [`RemoveOnDrop::keep`].
+struct RemoveOnDrop(Vec<PathBuf>);
+
+impl RemoveOnDrop {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self(paths)
+    }
+
+    fn keep(&mut self, path: &Path) {
+        self.0.retain(|candidate| candidate != path);
+    }
+}
+
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        for path in &self.0 {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+/// Free bytes on the file system holding `path`, when the platform says.
+fn available_bytes(path: &Path) -> Option<u64> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+        // SAFETY: an all-zero `statvfs` is a valid value of this plain C struct.
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `c_path` is NUL-terminated and `stat` is a valid out pointer.
+        if unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) } != 0 {
+            return None;
+        }
+        #[allow(clippy::unnecessary_cast)]
+        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        None
+    }
+}
+
+/// A rewrite copies every live record version into a new segment and builds
+/// a primary index beside it before anything old is freed. Starting one on a
+/// nearly full disk only fills it; refuse up front instead.
+fn ensure_space_for_rewrite(shared: &Shared) -> Result<()> {
+    let segment_bytes: u64 = shared
+        .state
+        .read()
+        .unwrap()
+        .segments
+        .iter()
+        .map(|segment| segment.len)
+        .sum();
+    let reclaimable = shared
+        .auto_compaction_state
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .estimated_reclaimable_bytes;
+    let live = segment_bytes.saturating_sub(reclaimable);
+    // Output segment, plus a quarter for the primary index and blob-reference
+    // runs, plus a fixed margin for the WAL and manifests.
+    let needed = live
+        .saturating_add(live / 4)
+        .saturating_add(16 * 1024 * 1024);
+    let available = if shared.faults.fail("compaction_free_space") {
+        Some(0)
+    } else {
+        available_bytes(&shared.dir)
+    };
+    match available {
+        Some(available) if available < needed => Err(Error::Io(std::io::Error::other(format!(
+            "not enough free space to compact: about {needed} bytes needed, {available} available"
+        )))),
+        _ => Ok(()),
+    }
+}
+
+/// Temporary files a crash can leave behind. The database directory is
+/// exclusively locked by this handle, so everything matching inside it is
+/// stale.
+fn cleanup_stale_temporaries(dir: &Path, spill_directory: Option<&Path>) {
+    let remove_matching = |folder: &Path, matches: &dyn Fn(&str) -> bool| {
+        let Ok(entries) = fs::read_dir(folder) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            if entry.file_name().to_str().is_some_and(matches) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    };
+    remove_matching(&dir.join(INDEXES_DIR).join("tmp"), &|_| true);
+    remove_matching(&dir.join(INDEXES_DIR), &|name| {
+        name == "blob-gc.refs.tmp" || name.ends_with(".bulk.tmp") || name.ends_with(".pidx.tmp")
+    });
+    remove_matching(&dir.join(SEGMENTS_DIR), &|name| name.ends_with(".bulk.tmp"));
+    // A configured spill directory may be shared with other databases or
+    // processes: only files of the engine's own patterns that nobody has
+    // touched for a day are removed there.
+    if let Some(spill) = spill_directory {
+        let Ok(entries) = fs::read_dir(spill) else {
+            return;
+        };
+        let stale = Duration::from_secs(24 * 60 * 60);
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            let ours = name.ends_with(".run")
+                && (name.starts_with("paged-") || name.starts_with("query-"));
+            let old = entry
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.elapsed().ok())
+                .is_some_and(|age| age >= stale);
+            if ours && old {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 fn cleanup_blob_staging(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir.join(BLOBS_DIR)) else {
         return;
@@ -11559,9 +12213,13 @@ fn cleanup_wal_bridge_staging(dir: &Path) {
     }
 }
 
-fn gc_blob_files(blobs_dir: &Path, mut referenced: impl FnMut(&str) -> bool) {
+/// Removes the blob chunks `referenced` reports as unreferenced. A chunk is
+/// canonical data: if a lookup fails, the pass stops and returns the error
+/// without deleting anything else, because "could not tell" must never be
+/// read as "unreferenced".
+fn gc_blob_files(blobs_dir: &Path, mut referenced: impl FnMut(&str) -> Result<bool>) -> Result<()> {
     let Ok(entries) = fs::read_dir(blobs_dir) else {
-        return;
+        return Ok(());
     };
     for entry in entries.flatten() {
         let path = entry.path();
@@ -11571,14 +12229,14 @@ fn gc_blob_files(blobs_dir: &Path, mut referenced: impl FnMut(&str) -> bool) {
         if path.extension().is_none_or(|extension| extension != "blob") {
             continue;
         }
-        let keep = path
-            .file_stem()
-            .map(|stem| referenced(&stem.to_string_lossy()))
-            .unwrap_or(false);
-        if !keep {
+        let Some(stem) = path.file_stem() else {
+            continue;
+        };
+        if !referenced(&stem.to_string_lossy())? {
             let _ = fs::remove_file(path);
         }
     }
+    Ok(())
 }
 
 /// Apply a DDL rewrite to one record payload. Values are copied byte for byte,
@@ -12304,6 +12962,72 @@ fn build_one_vector_index(
     Ok(vidx)
 }
 
+/// Builds the graph of `def` from canonical data as durable mmap runs at
+/// `version`, publishes their manifest and returns the mapped index. The
+/// graph in memory is flushed as a run whenever it reaches half of `budget`,
+/// so the index can be any size: building it used to need the whole graph
+/// resident, and failed with `MemoryLimit` (fencing writes when it was a
+/// compaction rebuild) once a table outgrew the maintenance pool. An empty
+/// table yields an empty mutable index and writes nothing.
+#[allow(clippy::too_many_arguments)]
+fn build_vector_index_runs(
+    dir: &Path,
+    blobs: &Path,
+    schema: &TableSchema,
+    def: &VectorIndexDef,
+    index: &PrimaryIdx,
+    readers: &SegmentReaders,
+    budget: usize,
+    version: u64,
+) -> Result<VecIdx> {
+    fn flush(
+        dir: &Path,
+        table: &str,
+        def: &VectorIndexDef,
+        vidx: &mut VecIdx,
+        version: u64,
+    ) -> Result<()> {
+        // Every flush, the first included, is a named run that only the
+        // manifest published at the end makes reachable. The legacy base
+        // name would be loaded on its own after an interrupted build, as if
+        // it held every vector up to `version`, and the rest would never be
+        // caught up.
+        let path = dir
+            .join(VECTORS_DIR)
+            .join(vidx_run_filename(dir, table, &def.column));
+        vidx.flush_delta_mmap(&path, table, &def.column, def, version)
+    }
+    let table = schema.name.as_str();
+    let flush_at = (budget / 2).max(1);
+    let mut vidx = VecIdx::new(def.clone());
+    let wanted = [def.column.as_str()];
+    let projection = RowProjection::new(Some(schema), Some(&wanted));
+    index.visit_table(table, None, |id, versions| {
+        let Some(last) = versions.last() else {
+            return Ok(true);
+        };
+        if last.is_tombstone() {
+            return Ok(true);
+        }
+        let rec = read_record_kind_keep(blobs, readers, &last.kind, &projection)?;
+        if let Some(Value::Vector(v)) = rec.get(&def.column) {
+            vidx.insert(id, v);
+            if vidx.delta_memory_bytes() > flush_at {
+                flush(dir, table, def, &mut vidx, version)?;
+            }
+        }
+        Ok(true)
+    })?;
+    if vidx.total_len() == 0 {
+        return Ok(vidx);
+    }
+    flush(dir, table, def, &mut vidx, version)?;
+    fsync_dir(&dir.join(VECTORS_DIR))?;
+    publish_vector_manifest(dir, table, &def.column, version, &mut vidx)?;
+    cleanup_vector_run_orphans(dir, table, &def.column, &vidx);
+    Ok(vidx)
+}
+
 fn vidx_path(dir: &Path, table: &str, column: &str) -> PathBuf {
     let key = format!("{table}\u{0}{column}");
     dir.join(VECTORS_DIR)
@@ -12433,14 +13157,14 @@ fn vector_merge_budget(shared: &Shared) -> usize {
 }
 
 fn vector_merge_estimate(run: &MappedRunSummary) -> usize {
-    if run.nodes == 0 {
-        0
-    } else {
-        (run.bytes as usize / run.nodes)
-            .saturating_mul(run.live)
-            .saturating_mul(VECTOR_MERGE_ESTIMATE_NUM)
-            / VECTOR_MERGE_ESTIMATE_DEN
-    }
+    (run.bytes as usize)
+        .checked_div(run.nodes)
+        .map_or(0, |per_node| {
+            per_node
+                .saturating_mul(run.live)
+                .saturating_mul(VECTOR_MERGE_ESTIMATE_NUM)
+                / VECTOR_MERGE_ESTIMATE_DEN
+        })
 }
 
 /// Runs one background merge will rebuild, chosen from `runs` (any order).
@@ -12521,7 +13245,7 @@ fn vector_merge_needed(shared: &Shared) -> bool {
     if shared.opts.read_only {
         return false;
     }
-    let rejected = shared.vector_merge_rejected.lock().unwrap();
+    let rejected = shared.vector_merge_rejected.lock_unpoisoned();
     vector_merge_target(
         &shared.state.read().unwrap(),
         vector_merge_budget(shared),
@@ -12541,8 +13265,7 @@ fn maybe_schedule_vector_merge(shared: &Shared) {
     }
     let sent = shared
         .maintenance_tx
-        .lock()
-        .unwrap()
+        .lock_unpoisoned()
         .as_ref()
         .is_some_and(|sender| sender.send(MaintenanceJob::MergeVectorRuns).is_ok());
     if !sent {
@@ -12553,7 +13276,7 @@ fn maybe_schedule_vector_merge(shared: &Shared) {
 }
 
 fn plan_vector_merge(shared: &Shared) -> Option<VectorMergePlan> {
-    let rejected = shared.vector_merge_rejected.lock().unwrap().clone();
+    let rejected = shared.vector_merge_rejected.lock_unpoisoned().clone();
     let state = shared.state.read().unwrap();
     let (key, files, estimate_bytes) =
         vector_merge_target(&state, vector_merge_budget(shared), &rejected)?;
@@ -12616,8 +13339,7 @@ fn build_vector_merge(
             // for the rest of the process rather than rebuilding them again.
             shared
                 .vector_merge_rejected
-                .lock()
-                .unwrap()
+                .lock_unpoisoned()
                 .extend(plan.selected.iter().map(|(file, _)| file.clone()));
             return Err(error);
         }
@@ -12663,7 +13385,7 @@ fn publish_vector_merge(
         None => (None, None),
     };
     let files: Vec<String> = plan.selected.iter().map(|(file, _)| file.clone()).collect();
-    let _publication = shared.derived_manifest_publication.lock().unwrap();
+    let _publication = shared.derived_manifest_publication.lock_unpoisoned();
     // Held while the manifest is written, so this replacement can never
     // overtake a compaction rebuild that replaced the whole run set.
     let _commit = shared.commit.lock();
@@ -12885,50 +13607,24 @@ fn load_or_build_vector_indexes(
                     )?;
                     vidx
                 }
-                None => {
-                    let resident = build_one_vector_index(
-                        blobs,
-                        table,
-                        def,
-                        index,
-                        readers,
-                        memory.maintenance_pool_bytes,
-                    )?;
-                    if read_only || resident.total_len() == 0 {
-                        resident
-                    } else {
-                        let path = vidx_path(dir, &table.name, &def.column);
-                        let tmp = path.with_extension("vidx.tmp");
-                        if let Err(error) = resident.dump_file(
-                            &tmp,
-                            &table.name,
-                            &def.column,
-                            def,
-                            committed_version,
-                        ) {
-                            let _ = fs::remove_file(&tmp);
-                            return Err(error);
-                        }
-                        fs::rename(&tmp, &path)?;
-                        fsync_dir(&dir.join(VECTORS_DIR))?;
-                        let (mut mapped, dump_version) =
-                            VecIdx::load_mmap_file(&path, &table.name, &def.column, def)?;
-                        if dump_version != committed_version {
-                            return Err(Error::Corrupt(
-                                "rebuilt vector index has the wrong generation".into(),
-                            ));
-                        }
-                        publish_vector_manifest(
-                            dir,
-                            &table.name,
-                            &def.column,
-                            committed_version,
-                            &mut mapped,
-                        )?;
-                        cleanup_vector_run_orphans(dir, &table.name, &def.column, &mapped);
-                        mapped
-                    }
-                }
+                None if read_only => build_one_vector_index(
+                    blobs,
+                    table,
+                    def,
+                    index,
+                    readers,
+                    memory.maintenance_pool_bytes,
+                )?,
+                None => build_vector_index_runs(
+                    dir,
+                    blobs,
+                    table,
+                    def,
+                    index,
+                    readers,
+                    memory.maintenance_pool_bytes,
+                    committed_version,
+                )?,
             };
             let retained = out
                 .values()
@@ -14111,7 +14807,7 @@ impl PendingBlobPublications {
             })
             .collect::<Vec<_>>();
         if !names.is_empty() {
-            let mut pending = shared.pending_blob_publications.lock().unwrap();
+            let mut pending = shared.pending_blob_publications.lock_unpoisoned();
             pending.extend(names.iter().cloned());
         }
         Self { shared, names }
@@ -14121,7 +14817,7 @@ impl PendingBlobPublications {
 impl Drop for PendingBlobPublications {
     fn drop(&mut self) {
         if !self.names.is_empty() {
-            let mut pending = self.shared.pending_blob_publications.lock().unwrap();
+            let mut pending = self.shared.pending_blob_publications.lock_unpoisoned();
             for name in &self.names {
                 pending.remove(name);
             }
@@ -14713,7 +15409,7 @@ mod primary_index_tests {
         let final_path = dir.path().join(BLOBS_DIR).join(format!("{name}.blob"));
         assert!(temporary.exists());
 
-        gc_blob_files(&dir.path().join(BLOBS_DIR), |_| false);
+        gc_blob_files(&dir.path().join(BLOBS_DIR), |_| Ok(false)).unwrap();
         assert!(temporary.exists(), "GC must not remove an in-flight commit");
         sink.publish().unwrap();
         assert!(!temporary.exists());
@@ -15173,7 +15869,7 @@ mod primary_index_tests {
         db.shared
             .vector_worker_alive
             .store(false, AtomicOrdering::Release);
-        *db.shared.vector_worker_error.lock().unwrap() = Some("injected worker failure".into());
+        *db.shared.vector_worker_error.lock_unpoisoned() = Some("injected worker failure".into());
 
         let error = db.wait_vector_indexing().unwrap_err();
         assert!(
@@ -15220,8 +15916,7 @@ mod primary_index_tests {
             .fetch_add(1, AtomicOrdering::SeqCst);
         db.shared
             .vector_tx
-            .lock()
-            .unwrap()
+            .lock_unpoisoned()
             .as_ref()
             .unwrap()
             .send(VecJob {
@@ -15281,8 +15976,8 @@ mod primary_index_tests {
             .derived_test_pause_before_publish
             .store(true, AtomicOrdering::Release);
         let _release = ReleasePause(db.shared.clone());
-        let cs = db.shared.commit.lock();
         let memory = Db::acquire_maintenance_memory(&db.shared);
+        let cs = db.shared.commit.lock();
         assert!(schedule_frozen_derived(&db.shared, memory).unwrap());
         drop(cs);
 
@@ -15440,8 +16135,8 @@ mod primary_index_tests {
             .store(true, AtomicOrdering::Release);
         let release = ReleasePause(db.shared.clone());
         {
-            let mut cs = db.shared.commit.lock();
             let memory = Db::acquire_maintenance_memory(&db.shared);
+            let mut cs = db.shared.commit.lock();
             assert!(schedule_frozen_checkpoint(&db.shared, &mut cs, memory).unwrap());
         }
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -15558,8 +16253,8 @@ mod primary_index_tests {
             fs::remove_dir(&spill).unwrap();
         }
         fs::write(&spill, b"block create_dir_all").unwrap();
-        let commit = db.shared.commit.lock();
         let memory = Db::acquire_maintenance_memory(&db.shared);
+        let commit = db.shared.commit.lock();
         assert!(schedule_frozen_derived(&db.shared, memory).unwrap());
         drop(commit);
         assert!(wait_for_background_derived(&db.shared).is_err());
@@ -15580,8 +16275,8 @@ mod primary_index_tests {
 
         fs::remove_file(&spill).unwrap();
         fs::create_dir(&spill).unwrap();
-        let commit = db.shared.commit.lock();
         let memory = Db::acquire_maintenance_memory(&db.shared);
+        let commit = db.shared.commit.lock();
         assert!(schedule_frozen_derived(&db.shared, memory).unwrap());
         drop(commit);
         wait_for_background_derived(&db.shared).unwrap();
@@ -15823,7 +16518,7 @@ mod primary_index_tests {
         let db = Db::open(&path).unwrap();
         assert_eq!(db.maintenance_stats().vector_runs, 3);
         // Stop the maintenance worker so this test drives the merge itself.
-        *db.shared.maintenance_tx.lock().unwrap() = None;
+        *db.shared.maintenance_tx.lock_unpoisoned() = None;
         for from in [120, 160] {
             insert_batch(&db, from);
             consolidate_derived_indexes(&db.shared).unwrap();

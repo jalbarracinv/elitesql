@@ -10,6 +10,7 @@
 
 use std::io::{BufRead, Write};
 use std::process::ExitCode;
+use std::time::Duration;
 
 use elitesql_core::{jsonio, Db, DbOptions, Durability, QueryOutput, Value};
 
@@ -57,6 +58,15 @@ SERVE OPTIONS:
   --max-connections <n>              concurrent connection cap (default 128)
   --max-concurrent-statements <n>    statements executing at once inside the
                                      engine (default 2 x cores; 0 = unbounded)
+  --exit-on-fence                    exit non-zero as soon as the database
+                                     refuses writes (failed WAL sync, internal
+                                     panic), so a supervisor restarts it and
+                                     the reopen re-validates the WAL
+  --idle-timeout <seconds>           close connections with no transaction or
+                                     cursor after this long without a request
+  --txn-timeout <seconds>            roll back a transaction or cursor idle
+                                     this long (default 30); its next request
+                                     gets code 21 on the same connection
 
 GLOBAL OPTIONS:
   --memory-mib <n>                   engine memory envelope (default 384). The
@@ -392,6 +402,30 @@ fn run_command(args: &mut Vec<String>) -> Result<ExitCode, String> {
                     .map_err(|_| format!("--max-connections expects a number, got '{value}'"))?,
                 None => serve::ServeOptions::default().max_connections,
             };
+            let exit_on_fence = match args.iter().position(|a| a == "--exit-on-fence") {
+                Some(i) => {
+                    args.remove(i);
+                    true
+                }
+                None => false,
+            };
+            let seconds = |name: &str, value: String| -> Result<Duration, String> {
+                value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|s| s.is_finite() && *s > 0.0)
+                    .map(Duration::from_secs_f64)
+                    .ok_or_else(|| {
+                        format!("{name} expects a positive number of seconds, got '{value}'")
+                    })
+            };
+            let idle_timeout = take_option(&mut args, "--idle-timeout")?
+                .map(|value| seconds("--idle-timeout", value))
+                .transpose()?;
+            let txn_timeout = take_option(&mut args, "--txn-timeout")?
+                .map(|value| seconds("--txn-timeout", value))
+                .transpose()?
+                .unwrap_or(serve::ServeOptions::default().txn_timeout);
             let mut opts = opts;
             if let Some(value) = take_option(&mut args, "--max-concurrent-statements")? {
                 opts.max_concurrent_statements = value.parse::<usize>().map_err(|_| {
@@ -427,6 +461,9 @@ fn run_command(args: &mut Vec<String>) -> Result<ExitCode, String> {
                     tcp,
                     token,
                     max_connections,
+                    exit_on_fence,
+                    idle_timeout,
+                    txn_timeout,
                 },
             )?;
             Ok(ExitCode::SUCCESS)

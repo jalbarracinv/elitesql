@@ -181,10 +181,19 @@ impl<T, V> ProbedRwLock<T, V> {
             guard,
             probe: started.map(|started| ((location, false), Instant::now(), started.elapsed())),
         };
-        match self.inner.read() {
-            Ok(guard) => Ok(wrap(guard)),
-            Err(poison) => Err(PoisonError::new(wrap(poison.into_inner()))),
-        }
+        // Poisoning never propagates as a panic: a thread that panicked
+        // while writing raised the flag `is_poisoned` reports, and the
+        // database fences writes on it (see `ensure_canonical_writable`).
+        // Readers keep working on the last published state.
+        Ok(wrap(
+            self.inner.read().unwrap_or_else(PoisonError::into_inner),
+        ))
+    }
+
+    /// Whether a thread panicked while holding the write lock, so the state
+    /// may be half-updated.
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.inner.is_poisoned()
     }
 
     #[track_caller]
@@ -210,10 +219,7 @@ impl<T, V> ProbedRwLock<T, V> {
             probe: started.map(|started| ((location, true), Instant::now(), started.elapsed())),
             lock: self,
         };
-        match result {
-            Ok(guard) => Ok(wrap(guard)),
-            Err(poison) => Err(PoisonError::new(wrap(poison.into_inner()))),
-        }
+        Ok(wrap(result.unwrap_or_else(PoisonError::into_inner)))
     }
 }
 
@@ -247,6 +253,14 @@ impl<T, V> DerefMut for ProbedWriteGuard<'_, T, V> {
 
 impl<T, V> Drop for ProbedWriteGuard<'_, T, V> {
     fn drop(&mut self) {
+        if std::thread::panicking() {
+            // The state may be half-updated: keep serving the last complete
+            // view. The lock becomes poisoned, which fences writes.
+            if let Some((site, acquired, wait)) = self.probe {
+                record(site, acquired, wait);
+            }
+            return;
+        }
         // Published while the write lock is still held: no reader of the
         // lock can observe a state newer than the view.
         let view = Arc::new((self.lock.build)(&self.guard));

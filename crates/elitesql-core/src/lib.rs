@@ -51,6 +51,10 @@
 
 mod backup;
 mod check;
+#[cfg(any(test, feature = "fault-injection"))]
+pub mod fault;
+#[cfg(not(any(test, feature = "fault-injection")))]
+mod fault;
 mod lock_probe;
 mod query_control;
 pub use query_control::QueryControl;

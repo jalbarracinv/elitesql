@@ -9,6 +9,11 @@ description = "EliteSQL command line: query/repl, check, repair, import/export a
 name = "elitesql"
 path = "src/main.rs"
 
+[features]
+# Test-only: arms `ELITESQL_FAULT` in the engine and enables the sidecar's
+# `__test_panic` op. Never enabled in published builds.
+fault-injection = ["elitesql-core/fault-injection"]
+
 [dependencies]
 elitesql-core = { path = "../elitesql-core" }
 serde_json = "1"

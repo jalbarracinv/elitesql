@@ -1001,6 +1001,24 @@ fn torn_wal_before_empty_reserved_successors_is_recoverable() {
     std::fs::write(path.join("wal/000003.wal"), b"").unwrap();
     let db = Db::open(&path).unwrap();
     assert_eq!(rows(db.query("SELECT body FROM docs").unwrap()).len(), 1);
+    // E07 (plan 2026-12-13): the reserved successors used to stay on disk,
+    // and every later checkpoint failed creating them again until a second
+    // reopen.
+    db.query("INSERT INTO docs(body) VALUES('after-recovery')")
+        .unwrap();
+    db.checkpoint().unwrap();
+    for i in 0..50 {
+        db.query(&format!("INSERT INTO docs(body) VALUES('more-{i}')"))
+            .unwrap();
+    }
+    db.checkpoint().unwrap();
+    assert_eq!(db.maintenance_stats().checkpoint_failures, 0);
+    assert_eq!(rows(db.query("SELECT body FROM docs").unwrap()).len(), 52);
+    drop(db);
+    let db = Db::open(&path).unwrap();
+    assert_eq!(rows(db.query("SELECT body FROM docs").unwrap()).len(), 52);
+    drop(db);
+    assert!(elitesql_core::check(&path).unwrap().is_ok());
 }
 
 #[test]
@@ -1167,4 +1185,99 @@ fn read_only_open_reports_what_it_could_not_expose() {
         "a partial view must be announced: {warnings:?}"
     );
     assert!(db.scan("docs").unwrap().len() < 20);
+}
+
+fn spread_unit_vector(i: usize, dim: usize) -> Vec<f32> {
+    let mut v: Vec<f32> = (0..dim)
+        .map(|d| {
+            let mut x = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (d as u64 + 1);
+            x ^= x >> 33;
+            x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+            x ^= x >> 33;
+            (x % 10_000) as f32 / 10_000.0 + 0.001
+        })
+        .collect();
+    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    v.iter_mut().for_each(|x| *x /= norm);
+    v
+}
+
+/// A bounded vector build writes several runs and publishes their manifest
+/// last. Interrupted before that, none of its files may pass for a complete
+/// index on the next open: every vector must still be found.
+#[test]
+fn an_interrupted_vector_build_is_rebuilt_not_loaded_partially() {
+    use elitesql_core::{Column, ColumnType, Durability, TableSchema, VectorIndexOptions};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vectors.esql");
+    let mut opts = DbOptions {
+        durability: Durability::Fast,
+        ..DbOptions::default()
+    };
+    opts.auto_compaction.enabled = false;
+    opts.memory.maintenance_pool_bytes = 2 * 1024 * 1024;
+    opts.memory.index_delta_pool_bytes = 2 * 1024 * 1024;
+    let (dim, count) = (64, 6_000);
+    let db = Db::create_with(&path, opts.clone()).unwrap();
+    db.create_table(TableSchema::new(
+        "docs",
+        vec![
+            Column::new("label", ColumnType::Text),
+            Column::vector("embedding", dim),
+        ],
+    ))
+    .unwrap();
+    let mut txn = db.begin();
+    for i in 0..count {
+        txn.insert(
+            "docs",
+            record(&[
+                ("id", Value::Text(format!("d{i:06}"))),
+                ("label", Value::Text("x".into())),
+                ("embedding", Value::Vector(spread_unit_vector(i, dim))),
+            ]),
+        )
+        .unwrap();
+        if i % 1000 == 999 {
+            txn.commit().unwrap();
+            txn = db.begin();
+        }
+    }
+    txn.commit().unwrap();
+    db.checkpoint().unwrap();
+    db.create_vector_index("docs", "embedding", VectorIndexOptions::default())
+        .unwrap();
+    assert!(
+        db.maintenance_stats().vector_runs > 1,
+        "the build should have needed several runs"
+    );
+    drop(db);
+    // The state of a build interrupted after its last run: no manifest.
+    for entry in std::fs::read_dir(path.join("vectors")).unwrap() {
+        let file = entry.unwrap().path();
+        if file.to_string_lossy().ends_with(".vidx.runs") {
+            std::fs::remove_file(file).unwrap();
+        }
+    }
+    let db = Db::open_with(&path, opts).unwrap();
+    let missing: Vec<usize> = (0..count)
+        .step_by(97)
+        .filter(|&i| {
+            let hits = db
+                .search_vector(
+                    "docs",
+                    "embedding",
+                    &spread_unit_vector(i, dim),
+                    1,
+                    &Default::default(),
+                )
+                .unwrap();
+            hits.first().map(|hit| hit.id.as_str()) != Some(format!("d{i:06}").as_str())
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "vectors missing after reopen: {missing:?}"
+    );
 }

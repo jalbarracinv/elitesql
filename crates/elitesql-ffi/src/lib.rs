@@ -712,6 +712,30 @@ pub unsafe extern "C" fn elitesql_checkpoint(db: *mut EliteSql) -> u32 {
     })
 }
 
+/// Whether the database still accepts writes, for a health check. Result:
+/// {"writable":bool,"fenced":string|null,"last_maintenance_error":string|null,
+/// "version":string}. After a failed WAL sync, an uncertain publication or
+/// an internal panic, writes are refused until the database is reopened
+/// (`fenced` says why); reads keep working. The same shape as the sidecar's
+/// `health` operation.
+///
+/// # Safety
+/// `db` must be a valid handle; `result_json` a valid output pointer.
+#[no_mangle]
+pub unsafe extern "C" fn elitesql_health(db: *mut EliteSql, result_json: *mut *mut c_char) -> u32 {
+    guard(|| {
+        let handle = unsafe { db_ref(db)? };
+        let fence = handle.db.write_fence();
+        let report = serde_json::json!({
+            "writable": fence.is_none(),
+            "fenced": fence,
+            "last_maintenance_error": handle.db.last_maintenance_error(),
+            "version": env!("CARGO_PKG_VERSION"),
+        });
+        out_string(result_json, report.to_string())
+    })
+}
+
 /// Rewrite segments dropping dead versions (respects live snapshots).
 ///
 /// # Safety

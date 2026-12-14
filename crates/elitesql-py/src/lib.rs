@@ -5,7 +5,8 @@
 //! `float32` buffers (NumPy arrays, `array('f')`, `memoryview`) directly via
 //! the CPython buffer protocol.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use elitesql_core::{
     Db, DbOptions, Durability, Error, HybridQuery, IndexingMode, QueryOutput, Record, Snapshot,
@@ -412,6 +413,33 @@ fn parse_indexing_mode(s: &str) -> PyResult<IndexingMode> {
 #[pyclass(name = "NativeDb")]
 pub struct NativeDb {
     db: Mutex<Option<Arc<Db>>>,
+    /// Open snapshots and transactions. Each pins engine state (a snapshot
+    /// version, the process lock), so `close` ends them before closing.
+    snapshots: Mutex<Vec<Weak<Mutex<Option<Snapshot>>>>>,
+    txns: Mutex<Vec<Weak<Mutex<Option<Txn>>>>>,
+    /// The process that opened the database; see `Drop`.
+    owner_pid: u32,
+}
+
+impl Drop for NativeDb {
+    fn drop(&mut self) {
+        // A copy inherited across fork() must not be destroyed in the child:
+        // closing joins engine threads that only exist in the parent (a hang
+        // or an abort at the child's exit) and would sync the parent's WAL.
+        if std::process::id() != self.owner_pid {
+            let db = self.db.get_mut().unwrap_or_else(|p| p.into_inner()).take();
+            std::mem::forget(db);
+        }
+    }
+}
+
+/// How long `close` waits for calls still running on other threads.
+const CLOSE_WAIT: Duration = Duration::from_secs(30);
+
+fn register<T>(registry: &Mutex<Vec<Weak<Mutex<Option<T>>>>>, child: &Arc<Mutex<Option<T>>>) {
+    let mut registry = registry.lock().unwrap_or_else(|p| p.into_inner());
+    registry.retain(|weak| weak.strong_count() > 0);
+    registry.push(Arc::downgrade(child));
 }
 
 impl NativeDb {
@@ -484,14 +512,41 @@ impl NativeDb {
             .map_err(map_err)?;
         Ok(Self {
             db: Mutex::new(Some(Arc::new(db))),
+            snapshots: Mutex::new(Vec::new()),
+            txns: Mutex::new(Vec::new()),
+            owner_pid: std::process::id(),
         })
     }
 
+    /// Closes the database for real: open snapshots are released and open
+    /// transactions rolled back (both then report "closed"), calls running
+    /// on other threads are waited for, and the process lock is released,
+    /// so the database can be reopened right after `close` returns.
     fn close(&self, py: Python<'_>) {
         let owned = self.db.lock().unwrap_or_else(|p| p.into_inner()).take();
-        if let Some(db) = owned {
-            py.detach(move || drop(db));
-        }
+        let Some(db) = owned else {
+            return;
+        };
+        let snapshots =
+            std::mem::take(&mut *self.snapshots.lock().unwrap_or_else(|p| p.into_inner()));
+        let txns = std::mem::take(&mut *self.txns.lock().unwrap_or_else(|p| p.into_inner()));
+        py.detach(move || {
+            for slot in snapshots.iter().filter_map(Weak::upgrade) {
+                slot.lock().unwrap_or_else(|p| p.into_inner()).take();
+            }
+            for slot in txns.iter().filter_map(Weak::upgrade) {
+                if let Some(txn) = slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
+                    txn.rollback();
+                }
+            }
+            // Calls in flight hold their own clone; the last one to finish
+            // would otherwise close the database after `close` returned.
+            let deadline = Instant::now() + CLOSE_WAIT;
+            while Arc::strong_count(&db) > 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            drop(db);
+        });
     }
 
     #[pyo3(signature = (sql, params=None))]
@@ -549,6 +604,8 @@ impl NativeDb {
             .map_err(map_err)
     }
 
+    // The arguments mirror the Python method's keyword arguments.
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (table, column, vector, top_k=10, filter=None, ef_search=None))]
     fn search_vector<'py>(
         &self,
@@ -581,6 +638,8 @@ impl NativeDb {
         Ok(out)
     }
 
+    // The arguments mirror the Python method's keyword arguments.
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (table, column, query, top_k=10, filter=None, columns=None))]
     fn search_text<'py>(
         &self,
@@ -643,7 +702,6 @@ impl NativeDb {
                     top_k,
                     filter: filter_rec,
                     ef_search,
-                    ..HybridQuery::default()
                 };
                 db.search_hybrid(table, &query)
             })
@@ -661,19 +719,19 @@ impl NativeDb {
 
     fn snapshot(&self, py: Python<'_>) -> PyResult<NativeSnapshot> {
         let db = self.get_db()?;
-        let snap = py.detach(|| db.snapshot());
+        let snap = Arc::new(Mutex::new(Some(py.detach(|| db.snapshot()))));
+        register(&self.snapshots, &snap);
         Ok(NativeSnapshot {
-            db,
-            snap: Mutex::new(Some(snap)),
+            db: Arc::downgrade(&db),
+            snap,
         })
     }
 
     fn transaction(&self, py: Python<'_>) -> PyResult<NativeTxn> {
         let db = self.get_db()?;
-        let txn = py.detach(|| db.begin());
-        Ok(NativeTxn {
-            txn: Mutex::new(Some(txn)),
-        })
+        let txn = Arc::new(Mutex::new(Some(py.detach(|| db.begin()))));
+        register(&self.txns, &txn);
+        Ok(NativeTxn { txn })
     }
 
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
@@ -689,12 +747,37 @@ impl NativeDb {
     fn version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
     }
+
+    /// `{"writable", "fenced", "last_maintenance_error", "version"}`, the
+    /// shape of the sidecar's `health` op. A fenced database refuses writes
+    /// until it is reopened; reads keep working.
+    fn health<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+        let db = self.get_db()?;
+        let (fence, maintenance_error) =
+            py.detach(|| (db.write_fence(), db.last_maintenance_error()));
+        let report = PyDict::new(py);
+        report.set_item("writable", fence.is_none())?;
+        report.set_item("fenced", fence)?;
+        report.set_item("last_maintenance_error", maintenance_error)?;
+        report.set_item("version", env!("CARGO_PKG_VERSION"))?;
+        Ok(report)
+    }
 }
 
 #[pyclass(name = "NativeSnapshot")]
 pub struct NativeSnapshot {
-    db: Arc<Db>,
-    snap: Mutex<Option<Snapshot>>,
+    /// Weak: a forgotten snapshot must not keep the database open after
+    /// `NativeDb.close`.
+    db: Weak<Db>,
+    snap: Arc<Mutex<Option<Snapshot>>>,
+}
+
+impl NativeSnapshot {
+    fn db(&self) -> Result<Arc<Db>, Error> {
+        self.db
+            .upgrade()
+            .ok_or_else(|| Error::InvalidArgument("database is closed".into()))
+    }
 }
 
 #[pymethods]
@@ -707,11 +790,12 @@ impl NativeSnapshot {
     ) -> PyResult<Option<Bound<'py, PyDict>>> {
         let rec = py
             .detach(|| {
+                let db = self.db()?;
                 let guard = self.snap.lock().unwrap_or_else(|p| p.into_inner());
                 let snap = guard
                     .as_ref()
                     .ok_or_else(|| Error::InvalidArgument("snapshot is closed".into()))?;
-                self.db.get_at(snap, table, id)
+                db.get_at(snap, table, id)
             })
             .map_err(map_err)?;
         rec.as_ref().map(|r| record_to_py(py, r)).transpose()
@@ -720,11 +804,12 @@ impl NativeSnapshot {
     fn scan<'py>(&self, py: Python<'py>, table: &str) -> PyResult<Bound<'py, PyList>> {
         let rows = py
             .detach(|| {
+                let db = self.db()?;
                 let guard = self.snap.lock().unwrap_or_else(|p| p.into_inner());
                 let snap = guard
                     .as_ref()
                     .ok_or_else(|| Error::InvalidArgument("snapshot is closed".into()))?;
-                self.db.scan_at(snap, table)
+                db.scan_at(snap, table)
             })
             .map_err(map_err)?;
         let out = PyList::empty(py);
@@ -741,7 +826,7 @@ impl NativeSnapshot {
 
 #[pyclass(name = "NativeTxn")]
 pub struct NativeTxn {
-    txn: Mutex<Option<Txn>>,
+    txn: Arc<Mutex<Option<Txn>>>,
 }
 
 #[pymethods]

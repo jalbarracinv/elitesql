@@ -1,0 +1,68 @@
+name: Nightly
+# Scale, crash and resource gates too slow for every push
+# (docs/plan-estabilidad-escalabilidad-2026-12-13.md, T0.6).
+on:
+  schedule:
+    - cron: '30 3 * * *'
+  workflow_dispatch:
+permissions:
+  contents: read
+defaults:
+  run:
+    # Explicit, so steps run with -o pipefail: a failing test piped into
+    # `tee` must fail the step.
+    shell: bash
+env:
+  RUST_TOOLCHAIN: 1.93.1
+jobs:
+  gates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup override set "$RUST_TOOLCHAIN"
+      - name: Build (release)
+        run: cargo build --release --locked --workspace --all-targets
+      - name: Scale tests (ELITESQL_SCALE=large)
+        env:
+          ELITESQL_SCALE: large
+        run: |
+          cargo test --release --locked -p elitesql-core \
+            --test sql_write_scale --test sql_in_list --test sql_deep_expr \
+            2>&1 | tee scale.log
+      - name: Crash injection, 200 rounds
+        env:
+          ELITESQL_CRASH_ITERS: '200'
+        run: cargo test --release --locked -p elitesql-core --test crash_kill 2>&1 | tee crash.log
+      - name: Fault-injection crash tests
+        run: |
+          cargo test --release --locked -p elitesql-core --features fault-injection --test fault_crash 2>&1 | tee -a crash.log
+          cargo test --release --locked -p elitesql-cli --features fault-injection --test serve_robustness 2>&1 | tee -a crash.log
+      - name: Real full disk (64 MiB tmpfs)
+        run: |
+          sudo mkdir -p /mnt/esql-full
+          sudo mount -t tmpfs -o size=64m tmpfs /mnt/esql-full
+          sudo chown "$(id -u):$(id -g)" /mnt/esql-full
+          ELITESQL_ENOSPC_DIR=/mnt/esql-full \
+            cargo test --release --locked -p elitesql-core --test enospc -- --nocapture 2>&1 | tee enospc.log
+      - name: Heap gate for large UPDATE/DELETE
+        run: |
+          dir="$(mktemp -d)"
+          cargo run --release --locked -p elitesql-core --example write_rss -- fill "$dir" 300000
+          ELITESQL_MAX_HEAP_MIB=290 \
+            cargo run --release --locked -p elitesql-core --example write_rss -- write "$dir" | tee heap.log
+      - name: Flake guard for timing-sensitive suites
+        run: |
+          for i in $(seq 1 20); do
+            cargo test --release --locked -p elitesql-core --test secondary_runs --test background_checkpoint --test commit_coordinator -q \
+              || { echo "failed on run $i"; exit 1; }
+          done
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: nightly-logs
+          path: '*.log'
+          if-no-files-found: ignore

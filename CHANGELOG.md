@@ -1,5 +1,83 @@
 # Changelog
 
+## 0.2.0-beta.2 (`0.2.0b2` on PyPI) — 2026-12-14
+
+Stability and scalability work from the review of 2026-12-13
+([plan](docs/plan-estabilidad-escalabilidad-2026-12-13.md)). Every change has
+a regression test that fails without it.
+
+Engine:
+- Fixed a deadlock between a commit under index-memory pressure and the
+  background checkpoint. Maintenance now always takes its exclusion before the
+  commit mutex, and debug builds assert that order.
+- A failed WAL sync now also stops commits that were already queued, and a
+  failed sync of the previous WAL during a checkpoint fences writes.
+- Blob GC no longer deletes a chunk when its reference lookup fails.
+- A panic inside a commit, the commit coordinator or a maintenance worker no
+  longer hangs other threads or poisons the state lock into cascading panics:
+  writes are fenced (`Db::write_fence()`), callers get `CommitUnknown`, and
+  workers keep running. The same holds for a panic while any engine lock is
+  held (a DDL, an explicit checkpoint, the Fast/Balanced commit mutex, which
+  never poisons on its own): writes are fenced naming the lock, and later
+  calls get a clean error instead of panicking in turn. `Db::checkpoint()` never reports a checkpoint that did
+  not happen. `MaintenanceStats` gains `checkpoint_failures`,
+  `maintenance_panics` and `blob_gc_aborted`; `Db::last_maintenance_error()`
+  returns the real cause.
+- Long `AND`/`OR` chains no longer overflow the stack (15,000 terms aborted
+  the process); statements are limited to 100,000 predicate terms.
+- Recovery resumes in the reserved WAL successors after a torn tail (later
+  checkpoints used to fail until a second reopen), and a writable open whose
+  replay exceeds the index-delta pool consolidates instead of refusing.
+  A torn WAL followed by one that holds commits now refuses to open
+  (`Corrupt`) instead of silently dropping those commits; `elitesql repair`
+  recovers both (see the manual's recovery section).
+- Compaction checks free space first, removes its partial output on failure,
+  is cancelled on close, keeps vector/BM25/equality indexes in place (searches
+  keep working), and no longer rewrites large insert-only databases on segment
+  count alone (`AutoCompactionOptions::max_segments_rewrite_bytes`). Stale
+  temporary files are swept on open.
+- Vector graphs are built as bounded runs: `CREATE VECTOR INDEX` and rebuilds
+  no longer fail on tables larger than the maintenance pool.
+- `UPDATE`/`DELETE` stream their rows instead of materializing the table;
+  `id IN (...)` uses point lookups; joins, BM25 and filtered vector searches
+  honour statement deadlines.
+
+Sidecar:
+- New `health` op and `writable`/`fenced` in `stats`; `--exit-on-fence`,
+  `--idle-timeout`, `--txn-timeout`. A handler panic closes only its
+  connection and counts in `handler_panics`; if it left the engine fenced,
+  `--exit-on-fence` exits non-zero so a supervisor restarts the server
+  (also when the fence comes from background work with no traffic).
+  "Too many connections" has its own retry-safe code 22.
+- An idle transaction is rolled back but the connection is kept; its next
+  request gets code 21. No more spinning on `EMFILE`; the connection cap
+  follows the descriptor limit; TCP uses `TCP_NODELAY` and keepalive.
+
+Python:
+- `AsyncSidecarClient` no longer deadlocks when it connects lazily or
+  reconnects over TCP, and cancellation no longer desynchronizes the stream.
+  Both sidecar clients reconnect after a lost connection outside a
+  transaction or cursor (re-authenticating over TCP), and open their own
+  connection after `fork()`. A connection the server closed while idle
+  (`--idle-timeout`, a restart) is replaced before the next request is sent,
+  so that request no longer fails as "maybe published".
+- `AsyncEliteSQL(executor=...)`; a cancelled `transaction()` is rolled back.
+- `EliteSQL.close()` closes for real with open snapshots or transactions;
+  an embedded handle inherited through `fork()` refuses use in the child,
+  and the child exits normally (it never closes the parent's engine).
+- `health()` on `EliteSQL`, `AsyncEliteSQL`, `SidecarClient` and
+  `AsyncSidecarClient` (C ABI: `elitesql_health`): whether the database still
+  accepts writes and why not, for an application health endpoint.
+- The ctypes loader refuses a `libelitesql` of another version
+  (`ELITESQL_ALLOW_VERSION_MISMATCH=1` to override) and skips an older build
+  of the same version that lacks newer entry points.
+- A sidecar refusal ("too many connections", code 22) is reported as such
+  even when the client's write fails because the server already closed.
+
+Testing: fault injection (`fault-injection` feature, `ELITESQL_FAULT`), the
+PyO3 extension in the acceptance gate (`ELITESQL_REQUIRE_NATIVE=1`), and a
+nightly workflow with scale, crash, real-ENOSPC and heap gates.
+
 ## 0.2.0-beta.1 (`0.2.0b1` on PyPI) — 2026-12-01
 
 First **Beta** release, focused on Python/AI applications in production.

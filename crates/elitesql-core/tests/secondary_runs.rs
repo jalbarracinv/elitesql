@@ -197,14 +197,22 @@ fn churn_on_one_key_does_not_accumulate_tombstones() {
         }
     };
 
+    // Accumulated tombstones are resident equality-index state, so its size
+    // measures the defect directly. Wall time is only reported: it depends
+    // on whatever else the machine is doing (this assertion used to compare
+    // timings and failed under a loaded full-suite run).
+    let delta_bytes = |db: &Db| db.secondary_delta_bytes("items");
     churn(&db, 250);
     let early = lookup_cost(&db);
+    let early_bytes = delta_bytes(&db);
     churn(&db, 2_750);
     let late = lookup_cost(&db);
+    let late_bytes = delta_bytes(&db);
     assert_eq!(live(&db), 1, "the churn left exactly the seeded row");
     assert!(
-        late < early * 4,
-        "lookup cost grew with the churn: {early:?} after 250 cycles, {late:?} after 3000"
+        late_bytes <= early_bytes.saturating_mul(2).saturating_add(4096),
+        "index delta grew with the churn: {early_bytes} bytes after 250 cycles, \
+         {late_bytes} after 3000 (lookups took {early:?} and {late:?})"
     );
 
     // A removal that does hide a published row is still recorded.
