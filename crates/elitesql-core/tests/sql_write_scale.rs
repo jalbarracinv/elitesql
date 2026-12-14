@@ -18,7 +18,12 @@ fn small_budget_db(dir: &std::path::Path) -> Db {
             memory: MemoryOptions {
                 query_working_bytes: 256 * 1024,
                 spill_directory: Some(dir.join("spill")),
-                ..MemoryOptions::default()
+                // The test bounds statement working memory, not the size of
+                // one transaction: at the large scale a single statement
+                // touches 250,000 rows, whose index delta (~136 MB) exceeds
+                // the default pool and is refused (correctly) with
+                // MemoryLimit. The ingest profile's 192 MiB pool holds it.
+                ..MemoryOptions::ingest_performance()
             },
             ..DbOptions::default()
         },
