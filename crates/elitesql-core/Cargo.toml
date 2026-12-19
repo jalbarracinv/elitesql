@@ -58,3 +58,7 @@ harness = false
 [[bench]]
 name = "vector"
 harness = false
+
+[[bench]]
+name = "text_search"
+harness = false

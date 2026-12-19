@@ -15,6 +15,7 @@ mod exec;
 mod lexer;
 mod parser;
 
+pub(crate) use exec::cmp_vals;
 pub(crate) use exec::{
     execute, execute_cursor, execute_cursor_named, execute_cursor_positional, execute_named,
     execute_named_bounded, execute_positional, execute_positional_bounded, execute_txn,

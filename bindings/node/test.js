@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const { PassThrough } = require('node:stream');
-const { SidecarClient, EliteSQLError, decodeValue, encodeParam, timestampMicros, parseJsonExact } = require('./elitesql');
+const { SidecarClient, EliteSQLError, decodeValue, encodeFilter, encodeParam, timestampMicros, parseJsonExact } = require('./elitesql');
 
 class FakeSocket extends PassThrough {
   constructor() {
@@ -134,6 +134,18 @@ async function main() {
   stalledSocket.destroy();
   assert.ok((await rejected).every(result => result.status === 'rejected'));
   assert.equal(stalledClient._pendingBytes, 0);
+
+  // Search filters: plain values match exactly, operator objects are ranges.
+  const at = new Date(Date.UTC(2026, 11, 1));
+  assert.deepEqual(
+    encodeFilter({ station: 'rpp', at: { between: [at, at] }, n: { '>=': 2n, '<': 5 }, meta: { a: 1 } }),
+    {
+      station: 'rpp',
+      at: { between: [encodeParam(at), encodeParam(at)] },
+      n: { '>=': { $t: 'int64', v: '2' }, '<': 5 },
+      meta: { $t: 'json', v: { a: 1 } },
+    },
+  );
 }
 
 main().catch((error) => {

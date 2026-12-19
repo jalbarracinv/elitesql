@@ -456,7 +456,9 @@ pub fn create_vector_index_json(db: &crate::Db, params: &J) -> Result<J> {
     Ok(json!(true))
 }
 
-/// Create a full-text index from a JSON params object: {"table","column"}.
+/// Create a full-text index from a JSON params object: {"table","column",
+/// "language"?: "es", "positions"?: bool}. Positions default to on for a
+/// language analyzer and off for the default one.
 pub fn create_text_index_json(db: &crate::Db, params: &J) -> Result<J> {
     let table = params
         .get("table")
@@ -466,25 +468,152 @@ pub fn create_text_index_json(db: &crate::Db, params: &J) -> Result<J> {
         .get("column")
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::InvalidArgument("missing 'column'".into()))?;
-    db.create_text_index(table, column)?;
+    let language = match params.get("language") {
+        None | Some(J::Null) => None,
+        Some(J::String(language)) => Some(language.as_str()),
+        Some(_) => return Err(Error::InvalidArgument("'language' must be a string".into())),
+    };
+    let mut options =
+        crate::TextIndexOptions::for_analyzer(crate::TextAnalyzer::from_language(language)?);
+    match params.get("positions") {
+        None | Some(J::Null) => {}
+        Some(J::Bool(b)) => options.positions = *b,
+        Some(_) => {
+            return Err(Error::InvalidArgument(
+                "'positions' must be a boolean".into(),
+            ))
+        }
+    }
+    db.create_text_index_with(table, column, options)?;
     Ok(json!(true))
 }
 
-fn filter_from_json(params: &J) -> Result<Option<Record>> {
-    match params.get("filter").and_then(|f| f.as_object()) {
-        None => Ok(None),
-        Some(filter) => {
-            let mut rec = Record::new();
-            for (k, v) in filter {
-                rec.insert(k.clone(), json_to_value(v)?);
+/// Comparison operators a filter value may use instead of a plain value.
+const RANGE_OPERATORS: [&str; 5] = [">=", ">", "<=", "<", "between"];
+
+/// Whether a filter value is a range (`{">=": a, "<": b}`,
+/// `{"between": [a, b]}`) rather than a value to compare for equality.
+pub fn is_range_object(map: &Map<String, J>) -> bool {
+    !map.is_empty()
+        && !map.contains_key("$t")
+        && map
+            .keys()
+            .all(|k| RANGE_OPERATORS.contains(&k.to_ascii_lowercase().as_str()))
+}
+
+/// Adds the conditions of one range object to `out` (one `RangeFilter` per
+/// operator; together they are a conjunction).
+pub fn push_range_filters(
+    column: &str,
+    ops: &[(String, Value, Option<Value>)],
+    out: &mut Vec<crate::RangeFilter>,
+) -> Result<()> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    for (op, value, high) in ops {
+        let filter = match op.to_ascii_lowercase().as_str() {
+            ">=" => crate::RangeFilter::new(column, Included(value.clone()), Unbounded),
+            ">" => crate::RangeFilter::new(column, Excluded(value.clone()), Unbounded),
+            "<=" => crate::RangeFilter::new(column, Unbounded, Included(value.clone())),
+            "<" => crate::RangeFilter::new(column, Unbounded, Excluded(value.clone())),
+            "between" => {
+                let high = high.clone().ok_or_else(|| {
+                    Error::InvalidArgument(format!("filter '{column}': between needs two values"))
+                })?;
+                crate::RangeFilter::between(column, value.clone(), high)
             }
-            Ok(Some(rec))
+            other => {
+                return Err(Error::InvalidArgument(format!(
+                    "filter '{column}': unknown operator '{other}' (use >=, >, <=, < or between)"
+                )))
+            }
+        };
+        out.push(filter);
+    }
+    Ok(())
+}
+
+/// A search `"filter"`: `{col: value}` for equality, `{col: {">=": a,
+/// "<": b}}` or `{col: {"between": [a, b]}}` for ranges.
+fn filters_from_json(params: &J) -> Result<(Option<Record>, Vec<crate::RangeFilter>)> {
+    let Some(filter) = params.get("filter").and_then(|f| f.as_object()) else {
+        return Ok((None, Vec::new()));
+    };
+    let mut equal = Record::new();
+    let mut ranges = Vec::new();
+    for (column, value) in filter {
+        match value {
+            J::Object(map) if is_range_object(map) => {
+                let mut ops = Vec::new();
+                for (op, operand) in map {
+                    if op.eq_ignore_ascii_case("between") {
+                        let pair =
+                            operand.as_array().filter(|a| a.len() == 2).ok_or_else(|| {
+                                Error::InvalidArgument(format!(
+                                    "filter '{column}': between takes [low, high]"
+                                ))
+                            })?;
+                        ops.push((
+                            op.clone(),
+                            json_to_value(&pair[0])?,
+                            Some(json_to_value(&pair[1])?),
+                        ));
+                    } else {
+                        ops.push((op.clone(), json_to_value(operand)?, None));
+                    }
+                }
+                push_range_filters(column, &ops, &mut ranges)?;
+            }
+            other => {
+                equal.insert(column.clone(), json_to_value(other)?);
+            }
         }
+    }
+    let equal = (!equal.is_empty()).then_some(equal);
+    Ok((equal, ranges))
+}
+
+/// `"highlight"` of a text search: `true` for the defaults, or
+/// `{"start","stop","max_words","ellipsis"}` with any subset.
+fn highlight_from_json(params: &J) -> Result<Option<crate::HighlightOptions>> {
+    match params.get("highlight") {
+        None | Some(J::Null) | Some(J::Bool(false)) => Ok(None),
+        Some(J::Bool(true)) => Ok(Some(crate::HighlightOptions::default())),
+        Some(J::Object(map)) => {
+            let mut options = crate::HighlightOptions::default();
+            for (key, value) in map {
+                let bad = || Error::InvalidArgument(format!("highlight: bad '{key}'"));
+                match key.as_str() {
+                    "start" => options.start = value.as_str().ok_or_else(bad)?.to_owned(),
+                    "stop" => options.stop = value.as_str().ok_or_else(bad)?.to_owned(),
+                    "ellipsis" => options.ellipsis = value.as_str().ok_or_else(bad)?.to_owned(),
+                    "max_words" => {
+                        options.max_words =
+                            value.as_u64().filter(|n| *n > 0).ok_or_else(bad)? as usize
+                    }
+                    _ => return Err(bad()),
+                }
+            }
+            Ok(Some(options))
+        }
+        Some(_) => Err(Error::InvalidArgument(
+            "'highlight' must be a boolean or an object".into(),
+        )),
+    }
+}
+
+fn match_all_from_json(params: &J) -> Result<bool> {
+    match params.get("match_all") {
+        None | Some(J::Null) => Ok(false),
+        Some(J::Bool(b)) => Ok(*b),
+        Some(_) => Err(Error::InvalidArgument(
+            "'match_all' must be a boolean".into(),
+        )),
     }
 }
 
 /// BM25 full-text search: {"table","column","query","top_k"?,
-/// "filter"?: {col: value}} -> {"hits":[{"id","score","record"}]}.
+/// "filter"?: {col: value | {op: value}}, "columns"?, "match_all"?,
+/// "highlight"?} -> {"hits":[{"id","score","record","snippet"?}]}.
 /// Optional `"columns"` of a search request: which columns each hit carries.
 /// Absent means every column, as before.
 fn columns_from_json(params: &J) -> Result<Option<Vec<String>>> {
@@ -521,21 +650,28 @@ pub fn search_text_json(db: &crate::Db, params: &J) -> Result<J> {
         .and_then(|v| v.as_str())
         .ok_or_else(|| Error::InvalidArgument("missing 'query'".into()))?;
     let top_k = params.get("top_k").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-    let filter = filter_from_json(params)?;
+    let (filter, ranges) = filters_from_json(params)?;
     // `"columns"` narrows what each hit carries; an empty list asks for ids
     // and scores alone, which is what a caller that only ranks needs.
     let columns = columns_from_json(params)?;
-    let hits = db.search_text_columns(
-        table,
-        column,
-        query,
-        top_k,
-        filter.as_ref(),
-        columns.as_deref(),
-    )?;
+    let options = crate::TextSearchOptions {
+        filter,
+        ranges,
+        columns,
+        match_all: match_all_from_json(params)?,
+        highlight: highlight_from_json(params)?,
+    };
+    let hits = db.search_text_with(table, column, query, top_k, &options)?;
     let hits_json: Vec<J> = hits
         .iter()
-        .map(|h| json!({"id": h.id, "score": h.score, "record": record_to_json(&h.record)}))
+        .map(|h| {
+            let mut hit =
+                json!({"id": h.id, "score": h.score, "record": record_to_json(&h.record)});
+            if let Some(snippet) = &h.snippet {
+                hit["snippet"] = J::String(snippet.clone());
+            }
+            hit
+        })
         .collect();
     Ok(json!({ "hits": hits_json }))
 }
@@ -579,6 +715,7 @@ pub fn search_hybrid_json(db: &crate::Db, params: &J) -> Result<J> {
             Some((column, vec))
         }
     };
+    let (filter, ranges) = filters_from_json(params)?;
     let query = crate::HybridQuery {
         text,
         vector: vector_data.as_ref().map(|(c, v)| (*c, v.as_slice())),
@@ -587,7 +724,9 @@ pub fn search_hybrid_json(db: &crate::Db, params: &J) -> Result<J> {
             .get("ef_search")
             .and_then(|v| v.as_u64())
             .map(|n| n as usize),
-        filter: filter_from_json(params)?,
+        filter,
+        ranges,
+        match_all: match_all_from_json(params)?,
     };
     let hits = db.search_hybrid(table, &query)?;
     let hits_json: Vec<J> = hits
@@ -618,20 +757,15 @@ pub fn search_vector_json(db: &crate::Db, params: &J) -> Result<J> {
         .collect::<Option<_>>()
         .ok_or_else(|| Error::InvalidArgument("non-numeric vector component".into()))?;
     let top_k = params.get("top_k").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
-    let mut opts = crate::VectorSearchOptions {
+    let (filter, ranges) = filters_from_json(params)?;
+    let opts = crate::VectorSearchOptions {
         ef_search: params
             .get("ef_search")
             .and_then(|v| v.as_u64())
             .map(|n| n as usize),
-        filter: None,
+        filter,
+        ranges,
     };
-    if let Some(filter) = params.get("filter").and_then(|f| f.as_object()) {
-        let mut rec = Record::new();
-        for (k, v) in filter {
-            rec.insert(k.clone(), json_to_value(v)?);
-        }
-        opts.filter = Some(rec);
-    }
     let hits = db.search_vector(table, column, &vector, top_k, &opts)?;
     let hits_json: Vec<J> = hits
         .iter()

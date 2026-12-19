@@ -1464,7 +1464,7 @@ pub(super) fn flush_frozen_derived_inner(
         })?;
         fsync_dir(&indexes_dir)?;
         let mapped = Arc::new(PagedIndex::open(&prepared)?);
-        validate_text_run(&mapped)?;
+        validate_text_run(&mapped, frozen_job.frozen.spec)?;
         *stage = format!(
             "publishing text index {}.{}",
             frozen_job.key.0, frozen_job.key.1
@@ -1772,7 +1772,7 @@ pub(super) fn consolidate_derived_indexes(shared: &Arc<Shared>) -> Result<()> {
         };
         text_written = text_written.saturating_add(meta.bytes);
         let mapped = Arc::new(PagedIndex::open(&path)?);
-        validate_text_run(&mapped)?;
+        validate_text_run(&mapped, index.spec)?;
         index.runs.push(TextRun {
             meta,
             index: mapped,
@@ -1927,12 +1927,12 @@ pub(super) fn rebuild_derived_indexes_after_rewrite(
             table
                 .text_indexes
                 .iter()
-                .map(|def| (table.name.clone(), def.column.clone()))
+                .map(|def| (table.name.clone(), def.column.clone(), def.spec()))
                 .collect::<Vec<_>>()
         })
         .collect();
     let mut rebuilt_text = HashMap::new();
-    for (table, column) in text_definitions {
+    for (table, column, spec) in text_definitions {
         let path = tidx_path(&shared.dir, &table, &column);
         let tmp = path.with_extension("tidx.tmp");
         let (doc_count, total_len) = write_text_from_canonical(
@@ -1940,6 +1940,7 @@ pub(super) fn rebuild_derived_indexes_after_rewrite(
             &temp_dir,
             version,
             budget,
+            spec,
             &st.blobs,
             st.catalog
                 .table(&table)
@@ -1960,6 +1961,7 @@ pub(super) fn rebuild_derived_indexes_after_rewrite(
             generation: version,
         };
         let index = TextIdx::paged_runs(
+            spec,
             version,
             vec![TextRun {
                 meta,

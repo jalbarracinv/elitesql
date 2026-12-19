@@ -304,11 +304,23 @@ hits = db.search_text("notes", "body", "quarterly numbers", top_k=10)
 hits = db.search_text("notes", "body", "quarterly numbers", top_k=10, columns=["workspace"])
 hits = db.search_hybrid("notes", text=("body", "quarterly numbers"),
                         vector=("emb", query_embedding), top_k=10)
+
+# Spanish: accents folded (ñ kept), stop words dropped, Snowball stems, so
+# "eleccion peru" finds "Elecciones en el Perú". Phrases, -exclusion, OR,
+# match_all (websearch_to_tsquery semantics), ranges and highlighted fragments:
+db.create_text_index("segments", "text", language="es")   # positions on by default
+hits = db.search_text(
+    "segments", "text", '"estado de emergencia" lima OR callao -simulacro',
+    match_all=True,
+    filter={"station": "rpp", "started_at": {"between": (t0, t1)}},
+    highlight=True,                     # hit["snippet"]: '… <b>estado</b> de <b>emergencia</b> en <b>Lima</b> …'
+)
 ```
 
 Replacing an embedding is a plain `UPDATE`; the index follows the committed
 row. Vector, filter and text search also work over the sidecar with the same
-method names.
+method names. Analyzers, query syntax, range filters and fragments are described
+in the manual's [full-text search](manual.md#full-text-search-bm25) section.
 
 An embedding can be a list of floats or `array('f')`. With the native
 extension, embedded searches also take any contiguous `float32` buffer
@@ -1101,6 +1113,17 @@ use elitesql_core::HybridQuery;
 
 db.create_text_index("notes", "body")?;                    // BM25
 let hits = db.search_text("notes", "body", "query", 10, None)?;
+
+// Spanish analyzer with positions; phrase + range + fragment.
+use elitesql_core::{HighlightOptions, RangeFilter, TextAnalyzer, TextIndexOptions, TextSearchOptions, Value};
+db.create_text_index_with("segments", "text", TextIndexOptions::for_analyzer(TextAnalyzer::Spanish))?;
+let hits = db.search_text_with("segments", "text", "\"elecciones en el peru\" -bolivia", 10,
+    &TextSearchOptions {
+        match_all: true,
+        ranges: vec![RangeFilter::between("at", Value::Int64(a), Value::Int64(b))],
+        highlight: Some(HighlightOptions::default()),
+        ..Default::default()
+    })?;
 let hits = db.search_hybrid("notes", &HybridQuery {        // RRF: text + vector
     text: Some(("body", "query")),
     vector: Some(("embedding", &query_embedding)),

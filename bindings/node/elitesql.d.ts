@@ -11,6 +11,21 @@ export interface Hit {
   score?: number;
   distance?: number;
   record: Record<string, unknown>;
+  /** Highlighted fragment, only when `searchText` was asked for one. */
+  snippet?: string;
+}
+
+/** A filter value: matched exactly, or a range. */
+export type FilterValue =
+  | unknown
+  | { '>='?: unknown; '>'?: unknown; '<='?: unknown; '<'?: unknown }
+  | { between: [unknown, unknown] };
+
+export interface HighlightOptions {
+  start?: string;
+  stop?: string;
+  maxWords?: number;
+  ellipsis?: string;
 }
 
 export class EliteSQLError extends Error {
@@ -47,18 +62,28 @@ export class SidecarClient {
     column: string,
     opts?: { metric?: 'cosine' | 'dot' | 'l2'; mode?: 'sync' | 'async'; m?: number; efConstruction?: number; quantized?: boolean },
   ): Promise<unknown>;
-  createTextIndex(table: string, column: string): Promise<unknown>;
+  createTextIndex(
+    table: string,
+    column: string,
+    opts?: { language?: 'es' | null; positions?: boolean },
+  ): Promise<unknown>;
   searchVector(
     table: string,
     column: string,
     vector: number[],
-    opts?: { topK?: number; efSearch?: number; filter?: Record<string, unknown> },
+    opts?: { topK?: number; efSearch?: number; filter?: Record<string, FilterValue> },
   ): Promise<Hit[]>;
   searchText(
     table: string,
     column: string,
     query: string,
-    opts?: { topK?: number; filter?: Record<string, unknown> },
+    opts?: {
+      topK?: number;
+      filter?: Record<string, FilterValue>;
+      columns?: string[];
+      matchAll?: boolean;
+      highlight?: boolean | HighlightOptions;
+    },
   ): Promise<Hit[]>;
   searchHybrid(
     table: string,
@@ -67,7 +92,8 @@ export class SidecarClient {
       vector?: [string, number[]];
       topK?: number;
       efSearch?: number;
-      filter?: Record<string, unknown>;
+      filter?: Record<string, FilterValue>;
+      matchAll?: boolean;
     },
   ): Promise<Hit[]>;
   checkpoint(): Promise<unknown>;

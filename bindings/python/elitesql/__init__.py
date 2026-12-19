@@ -393,6 +393,42 @@ def _encode_param(value: Any) -> Any:
     raise TypeError(f"unsupported EliteSQL parameter type: {type(value).__name__}")
 
 
+_RANGE_OPERATORS = frozenset({">=", ">", "<=", "<", "between"})
+
+
+def _is_range(value: Any) -> bool:
+    """A filter value that is a range (``{">=": a, "<": b}``,
+    ``{"between": (a, b)}``) rather than a value to match exactly."""
+    return (
+        isinstance(value, dict)
+        and bool(value)
+        and all(isinstance(k, str) and k.lower() in _RANGE_OPERATORS for k in value)
+    )
+
+
+def _encode_filter(filter: dict) -> dict:
+    """JSON form of a search ``filter``: equality values and ranges."""
+    out: dict[str, Any] = {}
+    for column, value in filter.items():
+        if _is_range(value):
+            out[column] = {
+                op: ([_encode_param(v) for v in operand] if op.lower() == "between"
+                     else _encode_param(operand))
+                for op, operand in value.items()
+            }
+        else:
+            out[column] = _encode_param(value)
+    return out
+
+
+def _highlight_param(highlight: Any) -> Any:
+    if highlight is None or highlight is False:
+        return None
+    if highlight is True or isinstance(highlight, dict):
+        return highlight
+    raise TypeError("highlight must be a bool or a dict")
+
+
 def _is_json_native(value: Any) -> bool:
     """True when `_encode_param` would return `value` unchanged."""
     if value is None or value.__class__ is bool or value.__class__ is str:
@@ -626,7 +662,7 @@ class EliteSQL:
         if ef_search is not None:
             params["ef_search"] = ef_search
         if filter is not None:
-            params["filter"] = filter
+            params["filter"] = _encode_filter(filter)
         out = ctypes.c_void_p()
         with self._lease() as handle:
             status = self._lib.elitesql_search_vector(
@@ -663,41 +699,80 @@ class EliteSQL:
             status = self._lib.elitesql_create_vector_index(handle, json.dumps(params).encode())
         _raise_if(self._lib, status)
 
-    def create_text_index(self, table: str, column: str) -> None:
+    def create_text_index(self, table: str, column: str, language: Optional[str] = None,
+                          positions: Optional[bool] = None) -> None:
+        """Create a BM25 index over ``column``.
+
+        ``language="es"`` selects the Spanish analyzer: accents folded (``ñ``
+        kept), Spanish stop words dropped, Snowball stems, so ``"eleccion
+        peru"`` finds ``"Elecciones en el Perú"``. The default (``None``)
+        only splits and lowercases. ``positions`` stores term positions so
+        phrase queries are answered from the index (without them a phrase is
+        checked on the text of each candidate); it defaults to on with a
+        language and off without one. Both are fixed for the life of the
+        index.
+        """
         native = self._native
         if native is not None:
             try:
-                native.create_text_index(table, column)
+                native.create_text_index(table, column, language=language, positions=positions)
                 return
             except RuntimeError as exc:
                 _rethrow_native(exc)
-        params = json.dumps({"table": table, "column": column}).encode()
+        request: dict[str, Any] = {"table": table, "column": column}
+        if language is not None:
+            request["language"] = language
+        if positions is not None:
+            request["positions"] = bool(positions)
+        params = json.dumps(request).encode()
         with self._lease() as handle:
             status = self._lib.elitesql_create_text_index(handle, params)
         _raise_if(self._lib, status)
 
     def search_text(self, table: str, column: str, query: str, top_k: int = 10,
                     filter: Optional[dict] = None,
-                    columns: Optional[list[str]] = None) -> list[dict]:
+                    columns: Optional[list[str]] = None,
+                    match_all: bool = False,
+                    highlight: Any = None) -> list[dict]:
         """Rank rows of ``table`` by BM25 over ``column``.
+
+        The query accepts ``"a phrase"``, ``-excluded`` words or phrases and
+        ``a OR b``. ``match_all=True`` requires every clause (or ``OR``
+        group), like PostgreSQL's ``websearch_to_tsquery``; otherwise rows
+        matching any clause are ranked.
+
+        ``filter`` maps columns to a value (equality) or to a range:
+        ``{"started_at": {">=": t0, "<": t1}}`` or
+        ``{"started_at": {"between": (t0, t1)}}``.
 
         ``columns`` narrows what each hit carries; ``[]`` returns ids and
         scores alone. A hit otherwise carries the whole row, indexed text
         included, which is most of what a search costs per result.
+
+        ``highlight=True`` (or a dict with ``start``, ``stop``, ``max_words``,
+        ``ellipsis``) adds a ``"snippet"`` to each hit: a fragment of the
+        indexed text with the matching words marked (``<b>…</b>``), not
+        HTML-escaped.
         """
+        highlight = _highlight_param(highlight)
         native = self._native
         if native is not None:
             try:
                 return native.search_text(
-                    table, column, query, top_k=top_k, filter=filter, columns=columns
+                    table, column, query, top_k=top_k, filter=filter, columns=columns,
+                    match_all=match_all, highlight=highlight,
                 )
             except RuntimeError as exc:
                 _rethrow_native(exc)
         params: dict[str, Any] = {
             "table": table, "column": column, "query": query, "top_k": top_k,
         }
+        if match_all:
+            params["match_all"] = True
+        if highlight is not None:
+            params["highlight"] = highlight
         if filter is not None:
-            params["filter"] = filter
+            params["filter"] = _encode_filter(filter)
         if columns is not None:
             params["columns"] = list(columns)
         out = ctypes.c_void_p()
@@ -714,21 +789,26 @@ class EliteSQL:
     def search_hybrid(self, table: str, text: Optional[tuple[str, str]] = None,
                       vector: Optional[tuple[str, Any]] = None, top_k: int = 10,
                       ef_search: Optional[int] = None,
-                      filter: Optional[dict] = None) -> list[dict]:
+                      filter: Optional[dict] = None,
+                      match_all: bool = False) -> list[dict]:
         """RRF fusion of BM25 text and ANN vector rankings.
 
         text=(column, query); vector=(column, embedding). One or both.
+        ``filter`` (equality and ranges, as in ``search_text``) applies to
+        both rankings; ``match_all`` to the text query.
         """
         native = self._native
         if native is not None:
             try:
                 return native.search_hybrid(
                     table, text=text, vector=vector, top_k=top_k,
-                    filter=filter, ef_search=ef_search
+                    filter=filter, ef_search=ef_search, match_all=match_all,
                 )
             except RuntimeError as exc:
                 _rethrow_native(exc)
         params: dict[str, Any] = {"table": table, "top_k": top_k}
+        if match_all:
+            params["match_all"] = True
         if text is not None:
             params["text"] = {"column": text[0], "query": text[1]}
         if vector is not None:
@@ -737,7 +817,7 @@ class EliteSQL:
         if ef_search is not None:
             params["ef_search"] = ef_search
         if filter is not None:
-            params["filter"] = filter
+            params["filter"] = _encode_filter(filter)
         out = ctypes.c_void_p()
         with self._lease() as handle:
             status = self._lib.elitesql_search_hybrid(
@@ -1418,7 +1498,7 @@ class SidecarClient:
         if ef_search is not None:
             request["ef_search"] = ef_search
         if filter is not None:
-            request["filter"] = filter
+            request["filter"] = _encode_filter(filter)
         hits = self._call(request)["hits"]
         for h in hits:
             h["record"] = _decode_record(h["record"])
@@ -1440,19 +1520,33 @@ class SidecarClient:
             request["quantized"] = True
         self._call(request)
 
-    def create_text_index(self, table: str, column: str) -> None:
-        self._call({"op": "create_text_index", "table": table, "column": column})
+    def create_text_index(self, table: str, column: str, language: Optional[str] = None,
+                          positions: Optional[bool] = None) -> None:
+        """See ``EliteSQL.create_text_index``."""
+        request: dict[str, Any] = {"op": "create_text_index", "table": table, "column": column}
+        if language is not None:
+            request["language"] = language
+        if positions is not None:
+            request["positions"] = bool(positions)
+        self._call(request)
 
     def search_text(self, table: str, column: str, query: str, top_k: int = 10,
                     filter: Optional[dict] = None,
-                    columns: Optional[list[str]] = None) -> list[dict]:
-        """See ``EliteSQL.search_text``; ``columns`` narrows each hit."""
+                    columns: Optional[list[str]] = None,
+                    match_all: bool = False,
+                    highlight: Any = None) -> list[dict]:
+        """See ``EliteSQL.search_text``."""
         request: dict[str, Any] = {
             "op": "search_text", "table": table, "column": column,
             "query": query, "top_k": top_k,
         }
+        if match_all:
+            request["match_all"] = True
+        highlight = _highlight_param(highlight)
+        if highlight is not None:
+            request["highlight"] = highlight
         if filter is not None:
-            request["filter"] = filter
+            request["filter"] = _encode_filter(filter)
         if columns is not None:
             request["columns"] = list(columns)
         hits = self._call(request)["hits"]
@@ -1463,8 +1557,11 @@ class SidecarClient:
     def search_hybrid(self, table: str, text: Optional[tuple[str, str]] = None,
                       vector: Optional[tuple[str, list[float]]] = None, top_k: int = 10,
                       ef_search: Optional[int] = None,
-                      filter: Optional[dict] = None) -> list[dict]:
+                      filter: Optional[dict] = None,
+                      match_all: bool = False) -> list[dict]:
         request: dict[str, Any] = {"op": "search_hybrid", "table": table, "top_k": top_k}
+        if match_all:
+            request["match_all"] = True
         if text is not None:
             request["text"] = {"column": text[0], "query": text[1]}
         if vector is not None:
@@ -1472,7 +1569,7 @@ class SidecarClient:
         if ef_search is not None:
             request["ef_search"] = ef_search
         if filter is not None:
-            request["filter"] = filter
+            request["filter"] = _encode_filter(filter)
         hits = self._call(request)["hits"]
         for h in hits:
             h["record"] = _decode_record(h["record"])

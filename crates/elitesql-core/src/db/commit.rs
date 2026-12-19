@@ -1871,11 +1871,12 @@ pub(super) fn estimate_staged_index_bytes(
             let mut charge_record = |record: &Record| {
                 for def in &table.schema.text_indexes {
                     if let Some(Value::Text(text)) = record.get(&def.column) {
-                        for token in crate::text::tokenize(text) {
+                        let per_token = if def.positions { 116 } else { 112 };
+                        for token in def.analyzer.terms(text) {
                             bytes = bytes
                                 .saturating_add(token.len())
                                 .saturating_add(change.id.len())
-                                .saturating_add(112);
+                                .saturating_add(per_token);
                         }
                     }
                 }

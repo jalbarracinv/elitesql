@@ -45,6 +45,10 @@ with EliteSQL("app.esql") as db:
     )
 
     hits = db.search_hybrid("notes", text=("body", "hello"), vector=("emb", embedding))
+    # Spanish analyzer (language="es"), query operators, ranges, fragments:
+    # see the manual's "Full-text search (BM25)" section.
+    hits = db.search_text("notes", "body", '"hello world" -spam', match_all=True,
+                          filter={"created": {">=": since}}, highlight=True)
     with db.snapshot() as snap:
         rows = snap.scan("notes")   # stable read while others write
 ```

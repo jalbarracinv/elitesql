@@ -88,6 +88,19 @@ pub fn compare(a: &str, b: &str) -> Ordering {
         .then_with(|| a.chars().map(tertiary).cmp(b.chars().map(tertiary)))
 }
 
+/// The base letter of `c` for accent-insensitive search: case folded, accents
+/// removed, with the same table and the same exception as the primary level of
+/// the collation: `ñ` keeps its own letter instead of folding onto `n`, so
+/// `año` and `ano` stay different words. Ligatures and `ß` fold onto their
+/// first letter, as they do when sorting.
+pub(crate) fn search_fold(c: char) -> char {
+    let (weight, _) = base(c);
+    if weight == after('n') {
+        return 'ñ';
+    }
+    char::from_u32(weight >> 2).unwrap_or(c)
+}
+
 /// Primary weight: the letter this character is a variant of, case folded.
 ///
 /// Weights are the code point shifted left, which leaves gaps between adjacent
@@ -316,6 +329,18 @@ mod tests {
         );
         // and never outranks a base-letter difference
         assert_eq!(compare("Arbol", "banana"), Ordering::Less);
+    }
+
+    #[test]
+    fn search_fold_removes_accents_and_keeps_enye() {
+        let fold = |s: &str| s.chars().map(search_fold).collect::<String>();
+        assert_eq!(fold("Elección"), "eleccion");
+        assert_eq!(fold("PERÚ"), "peru");
+        assert_eq!(fold("Pingüino"), "pinguino");
+        assert_eq!(fold("Año"), "año");
+        assert_eq!(fold("ÑANDÚ"), "ñandu");
+        assert_eq!(fold("Ça va"), "ca va");
+        assert_eq!(fold("2026"), "2026");
     }
 
     #[test]

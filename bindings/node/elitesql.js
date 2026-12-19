@@ -204,6 +204,30 @@ function encodeParam(value) {
   throw new TypeError(`unsupported EliteSQL parameter type: ${typeof value}`);
 }
 
+const RANGE_OPERATORS = new Set(['>=', '>', '<=', '<', 'between']);
+
+function isRange(value) {
+  return value !== null
+    && typeof value === 'object'
+    && Object.getPrototypeOf(value) === Object.prototype
+    && Object.keys(value).length > 0
+    && Object.keys(value).every((key) => RANGE_OPERATORS.has(key.toLowerCase()));
+}
+
+/**
+ * Wire form of a search `filter`: `{column: value}` matches exactly,
+ * `{column: {'>=': a, '<': b}}` or `{column: {between: [a, b]}}` is a range.
+ */
+function encodeFilter(filter) {
+  return Object.fromEntries(Object.entries(filter).map(([column, value]) => {
+    if (!isRange(value)) return [column, encodeParam(value)];
+    return [column, Object.fromEntries(Object.entries(value).map(([op, operand]) => [
+      op,
+      op.toLowerCase() === 'between' ? Array.from(operand, encodeParam) : encodeParam(operand),
+    ]))];
+  }));
+}
+
 function encodeParams(params) {
   if (Array.isArray(params)) return params.map(encodeParam);
   if (params && Object.getPrototypeOf(params) === Object.prototype) {
@@ -400,7 +424,7 @@ class SidecarClient {
   async searchVector(table, column, vector, { topK = 10, efSearch, filter } = {}) {
     const request = { op: 'search_vector', table, column, vector, top_k: topK };
     if (efSearch !== undefined) request.ef_search = efSearch;
-    if (filter !== undefined) request.filter = filter;
+    if (filter !== undefined) request.filter = encodeFilter(filter);
     const { hits } = await this._call(request);
     return hits.map((h) => ({ ...h, record: decodeRecord(h.record) }));
   }
@@ -413,31 +437,62 @@ class SidecarClient {
     return this._call(request);
   }
 
-  createTextIndex(table, column) {
-    return this._call({ op: 'create_text_index', table, column });
+  /**
+   * Create a BM25 index. `language: 'es'` selects the Spanish analyzer
+   * (accents folded keeping ñ, stop words dropped, Snowball stems).
+   * `positions` stores term positions for phrase queries; it defaults to on
+   * with a language and off without one.
+   */
+  createTextIndex(table, column, { language, positions } = {}) {
+    const request = { op: 'create_text_index', table, column };
+    if (language !== undefined && language !== null) request.language = language;
+    if (positions !== undefined && positions !== null) request.positions = Boolean(positions);
+    return this._call(request);
   }
 
   /**
    * Rank rows of `table` by BM25 over `column`.
    *
+   * The query accepts `"a phrase"`, `-excluded` and `a OR b`; `matchAll`
+   * requires every clause (PostgreSQL `websearch_to_tsquery` semantics).
+   * `filter` values match exactly, or are ranges: `{at: {'>=': a, '<': b}}`,
+   * `{at: {between: [a, b]}}`.
+   *
    * `columns` narrows what each hit carries; `[]` returns ids and scores
    * alone. A hit otherwise carries the whole row, indexed text included,
    * which is most of what a search costs per result.
+   *
+   * `highlight: true` (or `{start, stop, maxWords, ellipsis}`) adds a
+   * `snippet` to each hit, with matching words marked and no HTML escaping.
    */
-  async searchText(table, column, query, { topK = 10, filter, columns } = {}) {
+  async searchText(table, column, query, { topK = 10, filter, columns, matchAll, highlight } = {}) {
     const request = { op: 'search_text', table, column, query, top_k: topK };
-    if (filter !== undefined) request.filter = filter;
+    if (filter !== undefined) request.filter = encodeFilter(filter);
     if (columns !== undefined) request.columns = columns;
+    if (matchAll) request.match_all = true;
+    if (highlight) {
+      if (highlight === true) {
+        request.highlight = true;
+      } else {
+        const { start, stop, maxWords, ellipsis } = highlight;
+        request.highlight = {};
+        if (start !== undefined) request.highlight.start = start;
+        if (stop !== undefined) request.highlight.stop = stop;
+        if (maxWords !== undefined) request.highlight.max_words = maxWords;
+        if (ellipsis !== undefined) request.highlight.ellipsis = ellipsis;
+      }
+    }
     const { hits } = await this._call(request);
     return hits.map((h) => ({ ...h, record: decodeRecord(h.record) }));
   }
 
-  async searchHybrid(table, { text, vector, topK = 10, efSearch, filter } = {}) {
+  async searchHybrid(table, { text, vector, topK = 10, efSearch, filter, matchAll } = {}) {
     const request = { op: 'search_hybrid', table, top_k: topK };
     if (text) request.text = { column: text[0], query: text[1] };
     if (vector) request.vector = { column: vector[0], vector: vector[1] };
     if (efSearch !== undefined) request.ef_search = efSearch;
-    if (filter !== undefined) request.filter = filter;
+    if (filter !== undefined) request.filter = encodeFilter(filter);
+    if (matchAll) request.match_all = true;
     const { hits } = await this._call(request);
     return hits.map((h) => ({ ...h, record: decodeRecord(h.record) }));
   }
@@ -518,6 +573,7 @@ module.exports = {
   SidecarQueryCursor,
   EliteSQLError,
   decodeValue,
+  encodeFilter,
   encodeParam,
   encodeParams,
   timestampMicros,

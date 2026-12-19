@@ -47,6 +47,28 @@ async function main() {
       error => error.code === 18,
     );
     assert.equal(await client.ping(), true);
+
+    // Spanish full-text search: analyzer, operators, ranges and snippets.
+    await client.query(
+      'CREATE TABLE segments (id int AUTO_INCREMENT PRIMARY KEY, station text NOT NULL, at int NOT NULL, text text NOT NULL)',
+    );
+    await client.createTextIndex('segments', 'text', { language: 'es', positions: true });
+    const rows = [
+      ['rpp', 1, 'Elecciones en el Perú: el jurado electoral publicó resultados'],
+      ['exitosa', 2, 'La elección del nuevo alcalde de Lima se define hoy'],
+      ['rpp', 3, 'El Perú y Bolivia firman acuerdo; elecciones en Bolivia'],
+    ];
+    for (const row of rows) await client.query('INSERT INTO segments (station, at, text) VALUES (?, ?, ?)', row);
+    let hits = await client.searchText('segments', 'text', 'eleccion peru', { matchAll: true });
+    assert.equal(hits.length, 2);
+    assert.equal(hits[0].record.text, rows[0][2]);
+    hits = await client.searchText('segments', 'text', '"elecciones en el peru" -bolivia', { highlight: true, columns: [] });
+    assert.equal(hits.length, 1);
+    assert.equal(hits[0].snippet.startsWith('<b>Elecciones</b> en el <b>Perú</b>'), true);
+    hits = await client.searchText('segments', 'text', 'elecciones', { filter: { at: { between: [2, 3] } } });
+    assert.deepEqual(hits.map(h => h.record.at).sort(), [2, 3]);
+    hits = await client.searchHybrid('segments', { text: ['text', 'elecciones'], filter: { at: { '<': 3 } }, matchAll: true });
+    assert.equal(hits.length, 2);
   } finally {
     if (client) await client.close();
     if (server.exitCode === null && !startupError) {

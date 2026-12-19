@@ -1,5 +1,41 @@
 # Changelog
 
+## Unreleased
+
+Full-text search for Spanish, query operators, range filters and fragments.
+
+- Text indexes take an analyzer: `create_text_index(table, column,
+  language="es")` (Rust `Db::create_text_index_with` + `TextIndexOptions`)
+  folds accents with the collation's table (`ñ` kept), drops Spanish stop
+  words and applies Snowball Spanish stemming adapted to folded text, so
+  `eleccion peru` finds `Elecciones en el Perú`. The default analyzer is
+  unchanged. The analyzer is stored in the catalog (omitted for the default)
+  and in each index file's format entry (`ESQLTID3 …`; default indexes keep
+  `ESQLTID2`), and a file that disagrees with the catalog is rebuilt, never
+  read with the wrong analyzer.
+- Term positions for phrase queries: about +2 % index size and +2–4 % build
+  time on a Spanish radio-transcript benchmark, so on by default for a
+  language index (`positions=False` to leave them out) and off for a default
+  index (`positions=True` to add them; `TextIndexOptions::for_analyzer`).
+- Query syntax: `"phrase"`, `-word`, `-"phrase"`, `OR`; `match_all=True`
+  gives `websearch_to_tsquery` semantics. A query without operators takes the
+  previous path with identical scores.
+- Range filters (`>=`, `>`, `<=`, `<`, `between`) in `search_text`,
+  `search_hybrid` and `search_vector`: `filter={"at": {"between": (a, b)}}`;
+  Rust `RangeFilter`, `TextSearchOptions::ranges`, `HybridQuery::ranges`,
+  `VectorSearchOptions::ranges`.
+- Highlighted fragments on request: `highlight=True` or options, returned as
+  `snippet` (Rust `TextHit::snippet`, `HighlightOptions`).
+- Python, Node and the sidecar/C ABI JSON protocol expose all of it.
+- Fixed: `AsyncEliteSQL.search_hybrid` passed `filter` and `ef_search` in
+  each other's place; `AsyncSidecarClient.search_text/search_vector/
+  search_hybrid` returned the response wrapper instead of the hits, and its
+  `search_hybrid` sent a request shape the sidecar does not accept. The
+  ctypes and sidecar clients now encode datetimes and other typed values in
+  `filter` (they were sent as raw JSON).
+- Rust API: `HybridQuery`, `VectorSearchOptions` and `TextHit` gained fields;
+  struct literals need the new fields or `..Default::default()`.
+
 ## 0.2.0-beta.2 (`0.2.0b2` on PyPI) — 2026-12-14
 
 Stability and scalability work from the review of 2026-12-13

@@ -58,6 +58,7 @@ mod fault;
 mod lock_probe;
 mod query_control;
 pub use query_control::QueryControl;
+mod analysis;
 mod collate;
 mod db;
 mod ddl;
@@ -75,23 +76,26 @@ mod schema;
 mod segment;
 mod sql;
 mod text;
+mod text_query;
 mod value;
 mod vector;
 mod wal;
 
+pub use analysis::TextAnalyzer;
 pub use backup::{restore, BackupReport, RestoreReport};
 pub use check::{check, CheckReport};
 pub use collate::Collation;
 pub use db::{
     AutoCompactionOptions, Db, DbOptions, HybridHit, HybridQuery, MaintenanceStats, MemoryOptions,
-    QueryMemoryStats, Record, Snapshot, Txn,
+    QueryMemoryStats, RangeFilter, Record, Snapshot, TextSearchOptions, Txn,
 };
 pub use error::{Error, Result};
 pub use memory::GlobalMemoryStats;
 pub use repair::{salvage, SalvageReport};
 pub use schema::{Column, ForeignKeyDef, IndexDef, ReferentialAction, TableSchema};
 pub use sql::{QueryCursor, QueryOutput};
-pub use text::{TextHit, TextIndexDef};
+pub use text::{TextHit, TextIndexDef, TextIndexOptions};
+pub use text_query::HighlightOptions;
 pub use value::{ColumnType, Value};
 pub use vector::{
     IndexingMode, VectorHit, VectorIndexDef, VectorIndexOptions, VectorMetric, VectorSearchOptions,

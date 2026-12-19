@@ -49,8 +49,10 @@ use crate::segment::{
     encode_entry_into, segment_file_name, validate_segment, visit_segment, KIND_PUT, KIND_TOMBSTONE,
 };
 use crate::text::{
-    validate_run as validate_text_run, FrozenTextDelta, TextHit, TextIdx, TextIndexDef, TextRun,
+    validate_run as validate_text_run, FrozenTextDelta, TextHit, TextIdx, TextIndexDef,
+    TextIndexOptions, TextRun, TextSpec,
 };
+use crate::text_query::{HighlightOptions, ParsedQuery};
 use crate::value::{
     decode_value, encode_blob_ref, encode_value, encoded_value_eq, read_u16, read_u32, read_u64,
     read_u8, skip_value, write_blob_file_bytes, BlobRef, ColumnType, Value, TAG_NULL,
@@ -2160,7 +2162,7 @@ fn maybe_schedule_text_compaction(shared: &Shared) {
 
 fn compact_one_text_level(shared: &Arc<Shared>) -> Result<()> {
     let started = Instant::now();
-    let (key, generation, level, selected) = {
+    let (key, generation, level, selected, spec) = {
         let state = shared.state.read().unwrap();
         let Some((key, level)) = text_compaction_target(&state) else {
             return Ok(());
@@ -2177,7 +2179,7 @@ fn compact_one_text_level(shared: &Arc<Shared>) -> Result<()> {
             .take(DERIVED_LEVEL_FANOUT)
             .map(|run| (run.meta.clone(), run.index.clone()))
             .collect::<Vec<_>>();
-        (key, index.generation, level, selected)
+        (key, index.generation, level, selected, index.spec)
     };
     let indexes_dir = shared.dir.join(INDEXES_DIR);
     let next_level = level.saturating_add(1).min(DERIVED_BASE_LEVEL - 1);
@@ -2199,7 +2201,7 @@ fn compact_one_text_level(shared: &Arc<Shared>) -> Result<()> {
         generation,
     };
     let output_index = Arc::new(PagedIndex::open(&path)?);
-    validate_text_run(&output_index)?;
+    validate_text_run(&output_index, spec)?;
     let _publication = shared.derived_manifest_publication.lock_unpoisoned();
 
     let selected_names: HashSet<_> = selected
@@ -4130,6 +4132,185 @@ pub struct HybridQuery<'a> {
     pub ef_search: Option<usize>,
     /// Equality filters on other columns.
     pub filter: Option<Record>,
+    /// Range conditions on other columns, applied to both modalities.
+    pub ranges: Vec<RangeFilter>,
+    /// Text side: every clause must match (see [`Db::search_text_with`]).
+    pub match_all: bool,
+}
+
+/// A range condition on one column of a search filter: `column >= x`,
+/// `column < y`, `column BETWEEN a AND b`. Values compare as in SQL `WHERE`
+/// (numbers across int/float, timestamps, dates and times also against
+/// their text form); a row whose value is NULL, missing or not comparable
+/// fails the condition.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RangeFilter {
+    pub column: String,
+    pub lower: std::ops::Bound<Value>,
+    pub upper: std::ops::Bound<Value>,
+}
+
+impl RangeFilter {
+    pub fn new(
+        column: impl Into<String>,
+        lower: std::ops::Bound<Value>,
+        upper: std::ops::Bound<Value>,
+    ) -> RangeFilter {
+        RangeFilter {
+            column: column.into(),
+            lower,
+            upper,
+        }
+    }
+
+    /// `column BETWEEN low AND high` (both inclusive).
+    pub fn between(column: impl Into<String>, low: Value, high: Value) -> RangeFilter {
+        Self::new(
+            column,
+            std::ops::Bound::Included(low),
+            std::ops::Bound::Included(high),
+        )
+    }
+
+    /// `column >= value`.
+    pub fn at_least(column: impl Into<String>, value: Value) -> RangeFilter {
+        Self::new(
+            column,
+            std::ops::Bound::Included(value),
+            std::ops::Bound::Unbounded,
+        )
+    }
+
+    /// `column > value`.
+    pub fn greater_than(column: impl Into<String>, value: Value) -> RangeFilter {
+        Self::new(
+            column,
+            std::ops::Bound::Excluded(value),
+            std::ops::Bound::Unbounded,
+        )
+    }
+
+    /// `column <= value`.
+    pub fn at_most(column: impl Into<String>, value: Value) -> RangeFilter {
+        Self::new(
+            column,
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Included(value),
+        )
+    }
+
+    /// `column < value`.
+    pub fn less_than(column: impl Into<String>, value: Value) -> RangeFilter {
+        Self::new(
+            column,
+            std::ops::Bound::Unbounded,
+            std::ops::Bound::Excluded(value),
+        )
+    }
+
+    /// Whether `value` satisfies the condition.
+    pub fn accepts(&self, value: &Value) -> bool {
+        use std::cmp::Ordering::{Equal, Greater, Less};
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        if value.is_null() {
+            return false;
+        }
+        let lower_ok = match &self.lower {
+            Unbounded => true,
+            Included(b) => matches!(crate::sql::cmp_vals(value, b), Some(Greater | Equal)),
+            Excluded(b) => matches!(crate::sql::cmp_vals(value, b), Some(Greater)),
+        };
+        lower_ok
+            && match &self.upper {
+                Unbounded => true,
+                Included(b) => matches!(crate::sql::cmp_vals(value, b), Some(Less | Equal)),
+                Excluded(b) => matches!(crate::sql::cmp_vals(value, b), Some(Less)),
+            }
+    }
+}
+
+/// Every option of [`Db::search_text_with`].
+#[derive(Debug, Clone, Default)]
+pub struct TextSearchOptions {
+    /// Equality constraints on other columns.
+    pub filter: Option<Record>,
+    /// Range constraints on other columns.
+    pub ranges: Vec<RangeFilter>,
+    /// Columns each hit carries; `None` is the whole row, `Some(vec![])`
+    /// ids and scores alone.
+    pub columns: Option<Vec<String>>,
+    /// Every clause (or `OR` group) must match.
+    pub match_all: bool,
+    /// Return a highlighted fragment of the indexed column with each hit.
+    pub highlight: Option<HighlightOptions>,
+}
+
+/// Borrowed form of [`TextSearchOptions`] used internally.
+#[derive(Clone, Copy, Default)]
+struct TextSearchArgs<'a> {
+    filter: Option<&'a Record>,
+    ranges: &'a [RangeFilter],
+    columns: Option<&'a [String]>,
+    match_all: bool,
+    highlight: Option<&'a HighlightOptions>,
+}
+
+impl<'a> TextSearchArgs<'a> {
+    fn from_options(options: &'a TextSearchOptions) -> Self {
+        TextSearchArgs {
+            filter: options.filter.as_ref(),
+            ranges: &options.ranges,
+            columns: options.columns.as_deref(),
+            match_all: options.match_all,
+            highlight: options.highlight.as_ref(),
+        }
+    }
+}
+
+/// Rejects filter and range columns the table does not have.
+fn validate_search_filters(
+    schema: &TableSchema,
+    filter: Option<&Record>,
+    ranges: &[RangeFilter],
+) -> Result<()> {
+    let keys = filter
+        .into_iter()
+        .flat_map(|f| f.keys())
+        .chain(ranges.iter().map(|r| r.column.as_str()));
+    for key in keys {
+        if key != ID_COLUMN && schema.column(key).is_none() {
+            return Err(Error::SchemaViolation(format!(
+                "unknown filter column '{key}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Equality and range conditions of a search against one row.
+fn row_passes_filters(
+    id: &str,
+    rec: &Record,
+    filter: Option<&Record>,
+    ranges: &[RangeFilter],
+) -> bool {
+    let equal = filter.is_none_or(|f| {
+        f.iter().all(|(k, want)| {
+            if k == ID_COLUMN {
+                matches!(want, Value::Text(t) if t == id)
+            } else {
+                rec.get(k).unwrap_or(&Value::Null) == want
+            }
+        })
+    });
+    equal
+        && ranges.iter().all(|range| {
+            if range.column == ID_COLUMN && rec.get(ID_COLUMN).is_none() {
+                range.accepts(&Value::Text(id.to_owned()))
+            } else {
+                range.accepts(rec.get(&range.column).unwrap_or(&Value::Null))
+            }
+        })
 }
 
 /// One hybrid hit; higher `score` (RRF) is better.
@@ -6291,7 +6472,7 @@ impl Db {
         for def in &schema.text_indexes {
             st.text.insert(
                 (schema.name.clone(), def.column.clone()),
-                IndexCell::new(TextIdx::new()),
+                IndexCell::new(TextIdx::new(def.spec())),
             );
         }
         publication_error.map_or(Ok(()), Err)
@@ -6531,8 +6712,28 @@ impl Db {
     }
 
     /// Create a basic full-text index (inverted index + BM25) over a text
-    /// column, built from the current committed state.
+    /// column, built from the current committed state, with the default
+    /// analyzer and no positions.
     pub fn create_text_index(&self, table: &str, column: &str) -> Result<()> {
+        self.create_text_index_with(table, column, TextIndexOptions::default())
+    }
+
+    /// [`Db::create_text_index`] with a choice of analyzer (for instance
+    /// [`crate::TextAnalyzer::Spanish`]: accents folded, stop words dropped,
+    /// Snowball stems) and of whether postings store positions, which makes
+    /// phrase queries answerable from the index. The choice is recorded in
+    /// the catalog and in the index files and cannot be changed afterwards
+    /// except by dropping and recreating the index.
+    pub fn create_text_index_with(
+        &self,
+        table: &str,
+        column: &str,
+        options: TextIndexOptions,
+    ) -> Result<()> {
+        let spec = TextSpec {
+            analyzer: options.analyzer,
+            positions: options.positions,
+        };
         if self.shared.opts.read_only {
             return Err(Error::ReadOnly);
         }
@@ -6573,6 +6774,7 @@ impl Db {
             &temp_dir,
             version,
             self.shared.opts.memory.maintenance_pool_bytes,
+            spec,
             &st.blobs,
             st.catalog
                 .table(table)
@@ -6594,6 +6796,8 @@ impl Db {
             .text_indexes
             .push(TextIndexDef {
                 column: column.into(),
+                analyzer: spec.analyzer,
+                positions: spec.positions,
             });
         let publication_error =
             match publish_catalog_generation_locked(&self.shared, &mut cs, &mut st, next_catalog) {
@@ -6617,6 +6821,7 @@ impl Db {
                 generation: version,
             };
             let text = TextIdx::paged_runs(
+                spec,
                 version,
                 vec![TextRun {
                     meta,
@@ -7424,6 +7629,10 @@ impl Db {
     /// BM25 full-text search over an indexed text column. Results are the
     /// latest committed records, best score first. `filter` applies equality
     /// constraints on other columns.
+    ///
+    /// The query understands `"phrases"`, `-exclusions` and `OR` (see
+    /// [`Db::search_text_with`]); a query with none of them ranks documents
+    /// that contain any of its words, exactly as before.
     pub fn search_text(
         &self,
         table: &str,
@@ -7453,19 +7662,56 @@ impl Db {
     ) -> Result<Vec<TextHit>> {
         let _slot = self.statement_slot();
         let _memory = self.acquire_query_memory_bytes(self.query_admission_medium_bytes())?;
-        self.search_text_inner(table, column, query, top_k, filter, columns)
+        let args = TextSearchArgs {
+            filter,
+            columns,
+            ..TextSearchArgs::default()
+        };
+        self.search_text_inner(table, column, query, top_k, &args)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Full-text search with every option: equality `filter`, range
+    /// conditions (`ranges`, e.g. `started_at BETWEEN a AND b`), projected
+    /// `columns`, `match_all` and a highlighted fragment per hit
+    /// (`highlight`).
+    ///
+    /// Query syntax: `"words in a row"` is a phrase, `-word` or
+    /// `-"a phrase"` excludes, `a OR b` accepts either (`OR` in capitals).
+    /// Without `match_all`, documents matching any clause are ranked by
+    /// BM25; with it, every clause (or `OR` group) must match, as in
+    /// PostgreSQL's `websearch_to_tsquery`. A phrase is checked on the
+    /// positions stored in the index when it was created with them,
+    /// otherwise on the stored text of each candidate that would enter the
+    /// top-k.
+    pub fn search_text_with(
+        &self,
+        table: &str,
+        column: &str,
+        query: &str,
+        top_k: usize,
+        options: &TextSearchOptions,
+    ) -> Result<Vec<TextHit>> {
+        let _slot = self.statement_slot();
+        let _memory = self.acquire_query_memory_bytes(self.query_admission_medium_bytes())?;
+        let args = TextSearchArgs::from_options(options);
+        self.search_text_inner(table, column, query, top_k, &args)
+    }
+
     fn search_text_inner(
         &self,
         table: &str,
         column: &str,
         query: &str,
         top_k: usize,
-        filter: Option<&Record>,
-        columns: Option<&[String]>,
+        args: &TextSearchArgs<'_>,
     ) -> Result<Vec<TextHit>> {
+        let TextSearchArgs {
+            filter,
+            ranges,
+            columns,
+            match_all,
+            highlight,
+        } = *args;
         if top_k == 0 {
             return Ok(Vec::new());
         }
@@ -7484,15 +7730,7 @@ impl Db {
             .schemas
             .get(table)
             .ok_or_else(|| Error::TableNotFound(table.into()))?;
-        if let Some(f) = filter {
-            for key in f.keys() {
-                if key != ID_COLUMN && schema.column(key).is_none() {
-                    return Err(Error::SchemaViolation(format!(
-                        "unknown filter column '{key}'"
-                    )));
-                }
-            }
-        }
+        validate_search_filters(schema, filter, ranges)?;
         let text_key = (table.to_owned(), column.to_owned());
         let tidx = read_view
             .text
@@ -7521,16 +7759,36 @@ impl Db {
         let filter_projection = RowProjection::all(Some(schema));
         // The public list is owned for callers' convenience; the projection
         // wants slices, which costs one conversion per search, not per hit.
-        let wanted: Option<Vec<&str>> =
+        let mut wanted: Option<Vec<&str>> =
             columns.map(|names| names.iter().map(String::as_str).collect());
+        // A fragment needs the indexed text even when the caller did not ask
+        // for it; it is read, used and dropped from the hit.
+        let mut strip_text = false;
+        if highlight.is_some() {
+            if let Some(names) = wanted.as_mut() {
+                if !names.contains(&column) {
+                    names.push(column);
+                    strip_text = true;
+                }
+            }
+        }
         let projection = RowProjection::new(Some(schema), wanted.as_deref());
+        let text_only = [column];
+        let text_projection = RowProjection::new(Some(schema), Some(&text_only));
         // The state lock is never requested while the index is held.
         let index = tidx.read();
-        let collected = index.collect_query(query, TEXT_COLLECT_MAX_POSTINGS)?;
+        let analyzer = index.spec.analyzer;
+        let parsed = ParsedQuery::parse(query, analyzer, match_all)?;
+        let collected = if parsed.plain {
+            index.collect_query(query, TEXT_COLLECT_MAX_POSTINGS)?
+        } else {
+            None
+        };
 
         drop(index);
         let mut key = Vec::new();
         let mut view = directory.view(table, &mut key);
+        let check_row = filter.is_some() || !ranges.is_empty();
         // Visibility and filter check for one candidate against the snapshot.
         // The accepted version travels back with the answer: resolving it
         // again to decode the hit was a second full directory lookup for
@@ -7542,23 +7800,57 @@ impl Db {
             else {
                 return Ok(None);
             };
-            if let Some(f) = filter {
+            if check_row {
                 let rec =
                     read_record_kind_keep(&blobs, all_readers, &entry.kind, &filter_projection)?;
-                let ok = f.iter().all(|(k, want)| {
-                    if k == ID_COLUMN {
-                        matches!(want, Value::Text(t) if t == id)
-                    } else {
-                        rec.get(k).unwrap_or(&Value::Null) == want
-                    }
-                });
-                if !ok {
+                if !row_passes_filters(id, &rec, filter, ranges) {
                     return Ok(None);
                 }
             }
             Ok(Some(entry.kind))
         };
         let ranked: Vec<(String, f32, VKind)> = match collected {
+            None if !parsed.plain => {
+                // Operators: one streaming pass under the index lock, as the
+                // fallback below. A phrase on an index without positions is
+                // checked on the candidate's stored text, read from the same
+                // snapshot.
+                let mut text_key_buf = Vec::new();
+                let mut text_view = directory.view(table, &mut text_key_buf);
+                let mut doc_terms = |id: &str| -> Result<Option<Vec<(String, u32)>>> {
+                    let Some(entry) = text_view
+                        .newest(id, u64::MAX)?
+                        .filter(|entry| entry.version > epoch && !entry.is_tombstone())
+                    else {
+                        return Ok(None);
+                    };
+                    let rec =
+                        read_record_kind_keep(&blobs, all_readers, &entry.kind, &text_projection)?;
+                    Ok(Some(match rec.get(column) {
+                        Some(Value::Text(text)) => analyzer.positioned_terms(text),
+                        _ => Vec::new(),
+                    }))
+                };
+                let index = tidx.read();
+                let mut kinds = HashMap::new();
+                let ranked = index.search_query_top_k(&parsed, top_k, &mut doc_terms, |id| {
+                    Ok(match accept(id)? {
+                        Some(kind) => {
+                            kinds.insert(id.to_owned(), kind);
+                            true
+                        }
+                        None => false,
+                    })
+                })?;
+                drop(index);
+                ranked
+                    .into_iter()
+                    .map(|(id, score)| {
+                        let kind = kinds.remove(&id).expect("ranked ids were accepted");
+                        (id, score, kind)
+                    })
+                    .collect()
+            }
             Some(collected) => {
                 let mut candidates = collected.ranked();
                 let mut ranked = Vec::with_capacity(top_k.min(candidates.len()));
@@ -7598,9 +7890,25 @@ impl Db {
                     .collect()
             }
         };
+        let highlight_terms = highlight.map(|_| parsed.highlight_terms());
         let mut hits = Vec::with_capacity(ranked.len());
         for (id, score, kind) in ranked {
             let mut record = read_record_kind_keep(&blobs, all_readers, &kind, &projection)?;
+            let snippet = match (highlight, &highlight_terms) {
+                (Some(options), Some(terms)) => {
+                    let snippet = match record.get(column) {
+                        Some(Value::Text(text)) => {
+                            crate::text_query::highlight(analyzer, text, terms, options)
+                        }
+                        _ => String::new(),
+                    };
+                    if strip_text {
+                        record.remove(column);
+                    }
+                    Some(snippet)
+                }
+                _ => None,
+            };
             // Only a table that declares no id of its own surfaces the
             // physical key as `id`. Putting it on every hit overwrote the
             // declared column with a ULID, which is what hypothesis 41 fixed
@@ -7608,7 +7916,12 @@ impl Db {
             if implicit_id {
                 record.insert(ID_COLUMN, Value::Text(id.clone()));
             }
-            hits.push(TextHit { id, score, record });
+            hits.push(TextHit {
+                id,
+                score,
+                record,
+                snippet,
+            });
         }
         Ok(hits)
     }
@@ -7639,8 +7952,13 @@ impl Db {
 
         let mut fused: BTreeMap<String, (f32, Option<Record>)> = BTreeMap::new();
         if let Some((column, text)) = query.text {
-            let hits =
-                self.search_text_inner(table, column, text, fetch_k, query.filter.as_ref(), None)?;
+            let args = TextSearchArgs {
+                filter: query.filter.as_ref(),
+                ranges: &query.ranges,
+                match_all: query.match_all,
+                ..TextSearchArgs::default()
+            };
+            let hits = self.search_text_inner(table, column, text, fetch_k, &args)?;
             for (rank, hit) in hits.into_iter().enumerate() {
                 let entry = fused.entry(hit.id).or_insert((0.0, None));
                 entry.0 += 1.0 / (RRF_K + rank as f32 + 1.0);
@@ -7651,6 +7969,7 @@ impl Db {
             let opts = VectorSearchOptions {
                 ef_search: query.ef_search,
                 filter: query.filter.clone(),
+                ranges: query.ranges.clone(),
             };
             let hits = self.search_vector_inner(table, column, vector, fetch_k, &opts)?;
             for (rank, hit) in hits.into_iter().enumerate() {
@@ -7728,15 +8047,7 @@ impl Db {
                 )));
             }
         }
-        if let Some(filter) = &opts.filter {
-            for key in filter.keys() {
-                if key != ID_COLUMN && schema.column(key).is_none() {
-                    return Err(Error::SchemaViolation(format!(
-                        "unknown filter column '{key}'"
-                    )));
-                }
-            }
-        }
+        validate_search_filters(schema, opts.filter.as_ref(), &opts.ranges)?;
         let vcell = read_view
             .vector
             .get(&(table.to_owned(), column.to_owned()))
@@ -7816,17 +8127,8 @@ impl Db {
                     continue;
                 };
                 let mut rec = read_record_kind_keep(&blobs, all_readers, &entry.kind, &projection)?;
-                if let Some(filter) = &opts.filter {
-                    let ok = filter.iter().all(|(k, want)| {
-                        if k == ID_COLUMN {
-                            matches!(want, Value::Text(t) if *t == id)
-                        } else {
-                            rec.get(k).unwrap_or(&Value::Null) == want
-                        }
-                    });
-                    if !ok {
-                        continue;
-                    }
+                if !row_passes_filters(&id, &rec, opts.filter.as_ref(), &opts.ranges) {
+                    continue;
                 }
                 if implicit_id {
                     rec.insert(ID_COLUMN, Value::Text(id.clone()));
@@ -13794,6 +14096,7 @@ fn load_text_runs_at_most(
     dir: &Path,
     table: &str,
     column: &str,
+    spec: TextSpec,
     committed_version: u64,
 ) -> Result<(TextIdx, u64)> {
     let manifest = DerivedRunManifest::load_at_most(
@@ -13833,7 +14136,7 @@ fn load_text_runs_at_most(
         });
     }
     Ok((
-        TextIdx::paged_runs(generation, runs, manifest.aux[0], manifest.aux[1])?,
+        TextIdx::paged_runs(spec, generation, runs, manifest.aux[0], manifest.aux[1])?,
         generation,
     ))
 }
@@ -13975,7 +14278,7 @@ fn load_or_build_text_indexes(
         for def in &table.text_indexes {
             let key = (table.name.clone(), def.column.clone());
             if let Ok((mut text, index_gen)) =
-                load_text_runs_at_most(dir, &table.name, &def.column, committed_version)
+                load_text_runs_at_most(dir, &table.name, &def.column, def.spec(), committed_version)
             {
                 if catch_up_text_index(
                     blobs,
@@ -13999,6 +14302,7 @@ fn load_or_build_text_indexes(
                         blobs,
                         table,
                         &def.column,
+                        def.spec(),
                         index,
                         readers,
                         memory.index_delta_pool_bytes,
@@ -14017,6 +14321,7 @@ fn load_or_build_text_indexes(
                 &temp_dir,
                 committed_version,
                 memory.maintenance_pool_bytes,
+                def.spec(),
                 blobs,
                 table,
                 &def.column,
@@ -14043,6 +14348,7 @@ fn load_or_build_text_indexes(
                 generation: committed_version,
             };
             let text = TextIdx::paged_runs(
+                def.spec(),
                 committed_version,
                 vec![TextRun {
                     meta,
@@ -14062,11 +14368,12 @@ fn build_one_text_index(
     blobs: &Path,
     schema: &TableSchema,
     column: &str,
+    spec: TextSpec,
     index: &PrimaryIdx,
     readers: &SegmentReaders,
     budget: usize,
 ) -> Result<TextIdx> {
-    let mut out = TextIdx::new();
+    let mut out = TextIdx::new(spec);
     let wanted = [column];
     let projection = RowProjection::new(Some(schema), Some(&wanted));
     index.visit_table(&schema.name, None, |id, versions| {
@@ -14097,6 +14404,7 @@ fn write_text_from_canonical(
     temp_dir: &Path,
     dump_version: u64,
     budget: usize,
+    spec: TextSpec,
     blobs: &Path,
     schema: &TableSchema,
     column: &str,
@@ -14104,7 +14412,7 @@ fn write_text_from_canonical(
     readers: &SegmentReaders,
 ) -> Result<(u64, u64)> {
     let mut writer = ExternalPagedWriter::new(target, temp_dir, dump_version, budget)?;
-    TextIdx::write_format(&mut writer)?;
+    TextIdx::write_format(&mut writer, spec)?;
     let wanted = [column];
     let projection = RowProjection::new(Some(schema), Some(&wanted));
     let mut doc_count = 0u64;
@@ -14118,7 +14426,7 @@ fn write_text_from_canonical(
         }
         let record = read_record_kind_keep(blobs, readers, &last.kind, &projection)?;
         if let Some(Value::Text(text)) = record.get(column) {
-            if let Some(len) = TextIdx::write_document(&mut writer, id, text, dump_version)? {
+            if let Some(len) = TextIdx::write_document(&mut writer, spec, id, text, dump_version)? {
                 doc_count += 1;
                 total_len += len as u64;
             }

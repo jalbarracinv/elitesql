@@ -399,7 +399,7 @@ DROP INDEX IF EXISTS ON users (email)
 - `DROP TABLE` costs the same on one record or a billion. It unlinks the table from the catalog, which is what makes the drop durable: the records become unreachable immediately — a `SELECT`, a reopen, or a re-`CREATE TABLE` of the same name will never see them again. The **disk space** they occupied in existing segments is returned by the next compaction (`elitesql compact` or `Db::compact`).
 - `DROP INDEX` only removes the index. The column and its values stay; queries fall back to a scan, and a dropped `UNIQUE` index stops rejecting duplicates.
 - Index names are not stored (`CREATE INDEX` accepts one and derives its own), so an index is dropped the same way it is created: by table and column.
-- Vector (ANN) and full-text indexes are created through the Rust API and dropped there too: `Db::drop_vector_index` and `Db::drop_text_index`. Dropping a vector index also deletes its persisted graph.
+- Vector (ANN) and full-text indexes are created through the Rust API and dropped there too: `Db::drop_vector_index` and `Db::drop_text_index`. Dropping a vector index also deletes its persisted graph. A text index's analyzer (`language`) and `positions` are fixed when it is created; changing them is a drop and a new `create_text_index`.
 
 ### Schema changes and crashes
 
@@ -974,7 +974,7 @@ for hit in db.search_vector("docs", "embedding", [0.1, 0.2, 0.3, 0.4], top_k=5):
 # 0.0 hello
 ```
 
-`search_vector(table, column, vector, top_k=10, ef_search=None, filter=None)` returns a list of `{"id", "distance", "record"}`; vectors come back as lists of floats. `search_text(table, column, query, top_k=10, filter=None, columns=None)` takes a `columns` list that says what each hit should carry: a hit otherwise carries the whole row, indexed text column included, which for a caller that ranks and then reads one field is most of what a result costs. `columns=[]` returns ids and scores alone. The Node binding and the `elitesql serve` sidecar expose the same `search_vector` / `create_vector_index` / `search_text` / `search_hybrid` operations.
+`search_vector(table, column, vector, top_k=10, ef_search=None, filter=None)` returns a list of `{"id", "distance", "record"}`; vectors come back as lists of floats. `search_text(table, column, query, top_k=10, filter=None, columns=None, match_all=False, highlight=None)` (see [Full-text search](#full-text-search-bm25) for the query syntax, range filters and fragments) takes a `columns` list that says what each hit should carry: a hit otherwise carries the whole row, indexed text column included, which for a caller that ranks and then reads one field is most of what a result costs. `columns=[]` returns ids and scores alone. The Node binding and the `elitesql serve` sidecar expose the same `search_vector` / `create_vector_index` / `search_text` / `search_hybrid` operations.
 
 ### What SQL can and cannot do with a vector
 
@@ -986,6 +986,189 @@ SELECT * FROM docs ORDER BY distance(embedding, '[...]')     -- ❌ no such func
 ```
 
 Comparing or ordering by a vector fails with an explicit error. Nearest-neighbour ranking is `search_vector`; combining it with BM25 text ranking is `search_hybrid` (Reciprocal Rank Fusion). Both live in the API for now, and a SQL surface for them is a later phase.
+
+## Full-text search (BM25)
+
+A text index is an inverted index ranked with BM25 (`k1 = 1.2`, `b = 0.75`). It
+follows committed rows like any other index, survives crashes the same way, and
+is searched through the API (`search_text`, `search_hybrid`), not SQL.
+
+### 1. Create the index and pick an analyzer
+
+```python
+db.create_text_index("segments", "text")                                   # default analyzer
+db.create_text_index("segments", "text", language="es")                    # Spanish, with positions
+db.create_text_index("segments", "text", language="es", positions=False)   # Spanish, no positions
+```
+
+```rust
+use elitesql_core::{TextAnalyzer, TextIndexOptions};
+// Spanish with positions (what the bindings do for language="es"):
+db.create_text_index_with("segments", "text", TextIndexOptions::for_analyzer(TextAnalyzer::Spanish))?;
+// or spell both out:
+db.create_text_index_with("segments", "text", TextIndexOptions {
+    analyzer: TextAnalyzer::Spanish,
+    positions: false,
+})?;
+```
+
+Node: `client.createTextIndex('segments', 'text', { language: 'es' })` (and
+`positions: false` to leave them out). Sidecar / C ABI JSON:
+`{"op": "create_text_index", "table": "segments", "column": "text", "language": "es"}`,
+with an optional `"positions"`. `positions` defaults to on with a language and
+off without one (see [Phrases and positions](#3-phrases-and-positions)).
+
+The analyzer decides how text becomes terms, for the rows when they are indexed
+and for the query when it is searched:
+
+| | default (`language=None`) | Spanish (`language="es"`) |
+| --- | --- | --- |
+| Split | on anything that is not a letter or digit | same |
+| Kept pieces | 2 to 64 bytes | same, measured after folding |
+| Case | lowercased | lowercased |
+| Accents | kept (`elección` ≠ `eleccion`) | folded with the [collation](#collation-how-text-is-ordered)'s table; `ñ` stays its own letter (`año` ≠ `ano`) |
+| Stop words | none | Snowball's Spanish list (the one PostgreSQL's `spanish` configuration uses), except `estado`/`estados`/`estada`/`estadas`, which are content in news text |
+| Stemming | none | Snowball Spanish |
+| `Elecciones en el Perú` | `elecciones`, `en`, `el`, `perú` | `eleccion`, `peru` |
+
+So on a Spanish index the query `eleccion peru` finds `Elecciones en el Perú`,
+and `organizacion`, `organización` and `organizaciones` are one term.
+
+The Snowball stemmer runs on folded text, so a stem never depends on whether the
+writer or the searcher typed accents. Its suffix tables are therefore the
+published ones with accents removed, minus the accented verb endings whose bare
+spelling is a common noun ending (`-ía`, `-ías`, `-ió`, `-era`, `-ería`,
+`-aría`, `-ís`…): folded, those would have split `precio`/`precios`,
+`primera`/`primero` or `propia`/`propio`. Some verb forms therefore stem apart
+from their infinitive (`decidió` → `decidi`, `decidir` → `decid`); nouns and
+adjectives, which is what people search news for, stay together. Diminutives and
+derived adjectives keep their own stem (`peruano` is not `peru`).
+
+The choice is fixed for the life of the index: changing it means
+`drop_text_index` and creating it again. It is recorded twice on disk: in the
+catalog (`"analyzer": "spanish"`, `"positions": true`, both omitted for the
+defaults, so a catalog with only default indexes is unchanged) and in the format
+entry of every index file (`ESQLTID2` for a default index, as before;
+`ESQLTID3 analyzer=es positions=1` otherwise). A file that disagrees with the
+catalog is never read as the other analyzer: the index is rebuilt from the rows.
+Releases before this one do not know the Spanish analyzer: one of them opening
+such a database rebuilds that index from the rows with the default analyzer
+(searches then behave as a default index), and this release rebuilds it as
+Spanish again on its next open. A catalog DDL made by the older release drops
+the setting for good.
+
+### 2. Query syntax
+
+| Query | Meaning |
+| --- | --- |
+| `eleccion peru` | words |
+| `"elecciones en el Perú"` | a phrase: its words consecutive and in order. Stop words keep their place, so it matches `Elecciones en el Perú` but not `elecciones del Perú` |
+| `-lima`, `-"paro de transportistas"` | exclude rows containing the word or phrase |
+| `congreso OR parlamento` | either; `OR` must be in capitals (lowercase `or` is a word) |
+
+How the clauses combine depends on `match_all`:
+
+- `match_all=False` (default): a row matching **any** clause is a result, and
+  BM25 ranks rows that contain more of the query higher. A query without quotes,
+  `-` or `OR` takes exactly the path it always took, with the same scores.
+- `match_all=True`: **every** clause, or every `OR` group, must match: the
+  semantics of PostgreSQL's `websearch_to_tsquery` and of SQLite FTS5.
+
+```python
+db.search_text("segments", "text", "eleccion peru", match_all=True)
+db.search_text("segments", "text", '"estado de emergencia" lima OR callao -simulacro', match_all=True)
+```
+
+The score is the BM25 sum over the non-excluded words a row contains (phrase
+words included). A query made only of stop words, or only of exclusions, returns
+nothing: there is no word to rank by. There are no parentheses (`(a OR b) c` is
+read as `a OR b`, `c`), and a query may use at most 64 distinct terms.
+
+### 3. Phrases and positions
+
+A phrase needs to know where words are. An index with positions stores each
+term's positions in the document next to its posting (as varint gaps), and
+answers phrases from the index. Without positions a phrase still works: candidates that
+contain every word of the phrase are checked against their stored text, and only
+those that would enter the top-k are read.
+
+Measured cost on 100,000 synthetic Spanish radio-transcript rows of 40–80 words
+(`cargo bench -p elitesql-core --bench text_search`, Apple Silicon):
+
+| | default analyzer | `es`, `positions=False` | `es` (positions on) |
+| --- | ---: | ---: | ---: |
+| Index size | 256.7 MB | 146.5 MB | 149.9 MB (+2.3 %) |
+| Insert 100,000 rows into an indexed table | 23.2–24.0 s | 16.7 s | 17.3 s (+3.6 %) |
+| `create_text_index` over 100,000 rows | 21.1–22.0 s | 14.0 s | 14.2 s (+1.7 %) |
+| Phrase `"elecciones congreso"`, p50 | 17.9 ms | 26.5 ms | 24.8 ms |
+| Words `elecciones congreso`, p50 | 22.4 ms | 27.1 ms | 27.8 ms |
+
+Positions cost about 2 % of index size and 2–4 % of build time, and make
+phrases cheaper, so **a language index stores them unless you pass
+`positions=False`**. A default-analyzer index does not (pass `positions=True`
+to get them): its files stay in the historical format. The Spanish index is
+smaller and faster to build than the default one (stop words are half of the
+words), while a query over the same words is somewhat slower: a stem gathers
+every form (`eleccion` is `elección` and `elecciones`, `congres` is `congreso`
+and `congresista`), so its posting list is longer.
+
+### 4. Filters: equality and ranges
+
+`filter` maps a column to a value (equality, as before) or to a range:
+
+```python
+import datetime as dt
+t0 = dt.datetime(2026, 12, 1, tzinfo=dt.timezone.utc)
+db.search_text("segments", "text", "huaico", filter={
+    "station": "rpp",                                                  # =
+    "started_at": {">=": t0, "<": t0 + dt.timedelta(days=1)},          # >=, <
+})
+db.search_text("segments", "text", "huaico",
+               filter={"started_at": {"between": (t0, t0 + dt.timedelta(days=7))}})   # BETWEEN, inclusive
+```
+
+Operators: `>=`, `>`, `<=`, `<`, `between` (a `(low, high)` pair, both
+inclusive). Several operators on one column are combined with AND. Values
+compare as in a SQL `WHERE`: integers and floats against each other, timestamps,
+dates and times also against their text form (`"2026-12-01T00:00:00Z"`); a row
+whose value is NULL, missing or not comparable does not pass. A dict whose keys
+are not all operators is still an equality value (a JSON column).
+
+In Rust: `TextSearchOptions { ranges: vec![RangeFilter::between("started_at", a, b)], .. }`
+with `RangeFilter::{at_least, greater_than, at_most, less_than, new}`. Node and
+the sidecar take the same JSON shape: `{"started_at": {">=": a, "<": b}}`,
+`{"started_at": {"between": [a, b]}}`.
+
+Filters are checked on the candidates in ranking order, as equality filters
+always were: a very selective filter over a common word reads more candidates
+before it finds `top_k` that pass. The same `filter` works in `search_vector`
+and `search_hybrid`, where it applies to both rankings.
+
+### 5. Highlighted fragments
+
+Only when asked, each hit gets a `snippet`: a fragment of the indexed column,
+at most `max_words` words, chosen to contain the most distinct query words and
+centred on them, with every matching word marked:
+
+```python
+hits = db.search_text("segments", "text", "eleccion peru", columns=[], highlight=True)
+hits[0]["snippet"]   # '<b>Elecciones</b> en el <b>Perú</b>: el jurado electoral publicó resultados'
+db.search_text("segments", "text", "huaico", highlight={"start": "[", "stop": "]", "max_words": 20, "ellipsis": "..."})
+```
+
+Defaults: `<b>`, `</b>`, 35 words (as `ts_headline`), `…` where text was cut.
+The fragment is **not** HTML-escaped: escape it before inserting it into a page,
+or choose markers your renderer understands. The indexed column is read for the
+fragment even with `columns=[]`, and not returned. Rust:
+`TextSearchOptions { highlight: Some(HighlightOptions::default()), .. }` and
+`TextHit::snippet`; Node: `highlight: true` or `{ start, stop, maxWords, ellipsis }`.
+
+### 6. Hybrid search
+
+`search_hybrid(table, text=(column, query), vector=(column, embedding), filter=..., match_all=...)`
+fuses the BM25 and the vector rankings with Reciprocal Rank Fusion (`k = 60`).
+The text side understands the same query syntax, `match_all` applies to it, and
+`filter` (equality and ranges) applies to both sides.
 
 ## How the planner decides
 
@@ -1051,7 +1234,7 @@ All of this fails with a clear error, never with surprise behavior:
 | Subqueries, CTEs (`WITH`), `UNION` | rewrite as separate queries |
 | `FULL OUTER JOIN`, `CROSS JOIN` | two queries + merge in the app |
 | Arithmetic outside `UPDATE SET`; arbitrary functions | compute in the application |
-| `LIKE`, `BETWEEN` | `BETWEEN` → `>= AND <=`; text search: `db.create_text_index` + `db.search_text` (BM25, Rust API/bindings) |
+| `LIKE`, `BETWEEN` | `BETWEEN` → `>= AND <=`; text search: `db.create_text_index` + `db.search_text` (BM25, Rust API/bindings; see [Full-text search](#full-text-search-bm25)) |
 | `DISTINCT` | deduplicate in the app |
 | `ALTER COLUMN` / `MODIFY` (type or nullability changes) | add the new column, copy with `UPDATE`, drop the old one |
 | `ALTER TABLE ... ADD/DROP FOREIGN KEY` | declare one-column references when creating empty tables |

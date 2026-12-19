@@ -212,7 +212,7 @@ pub(super) fn compare_numeric(a: &Value, b: &Value) -> Option<Ordering> {
 /// Strict ordering for WHERE comparisons; None = not comparable.
 /// Text literals coerce against date/time columns ('2026-08-07', '09:30:00')
 /// so natural predicates work without a cast syntax.
-pub(super) fn cmp_vals(a: &Value, b: &Value) -> Option<Ordering> {
+pub(crate) fn cmp_vals(a: &Value, b: &Value) -> Option<Ordering> {
     match (a, b) {
         (Value::Text(x), Value::Text(y)) => Some(x.cmp(y)),
         (Value::Bool(x), Value::Bool(y)) => Some(x.cmp(y)),

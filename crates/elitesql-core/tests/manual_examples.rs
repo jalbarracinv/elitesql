@@ -112,6 +112,7 @@ fn vectors_declare_insert_and_search() {
             &VectorSearchOptions {
                 ef_search: Some(128),
                 filter: Some(filter),
+                ..Default::default()
             },
         )
         .unwrap();

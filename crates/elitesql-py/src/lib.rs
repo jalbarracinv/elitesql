@@ -9,8 +9,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 
 use elitesql_core::{
-    Db, DbOptions, Durability, Error, HybridQuery, IndexingMode, QueryOutput, Record, Snapshot,
-    Txn, Value, VectorIndexOptions, VectorMetric, VectorSearchOptions,
+    Db, DbOptions, Durability, Error, HighlightOptions, HybridQuery, IndexingMode, QueryOutput,
+    RangeFilter, Record, Snapshot, TextAnalyzer, TextIndexOptions, TextSearchOptions, Txn, Value,
+    VectorIndexOptions, VectorMetric, VectorSearchOptions,
 };
 use pyo3::buffer::PyBuffer;
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
@@ -302,6 +303,95 @@ fn py_dict_to_record(dict: &Bound<'_, PyDict>) -> PyResult<Record> {
         rec.insert(key, py_to_value(&v)?);
     }
     Ok(rec)
+}
+
+/// Operators a search filter value may use: `{"at": {">=": a, "<": b}}`,
+/// `{"at": {"between": (a, b)}}`.
+const RANGE_OPERATORS: [&str; 5] = [">=", ">", "<=", "<", "between"];
+
+/// A search `filter` dict: plain values compare for equality, a dict whose
+/// keys are all operators is a range.
+fn py_filter(dict: Option<&Bound<'_, PyDict>>) -> PyResult<(Option<Record>, Vec<RangeFilter>)> {
+    let Some(dict) = dict else {
+        return Ok((None, Vec::new()));
+    };
+    let mut equal = Record::new();
+    let mut ranges = Vec::new();
+    for (k, v) in dict.iter() {
+        let column: String = k.extract()?;
+        let ops = v.cast::<PyDict>().ok().filter(|ops| {
+            !ops.is_empty()
+                && ops.iter().all(|(op, _)| {
+                    op.extract::<String>()
+                        .is_ok_and(|op| RANGE_OPERATORS.contains(&op.to_ascii_lowercase().as_str()))
+                })
+        });
+        let Some(ops) = ops else {
+            equal.insert(column, py_to_value(&v)?);
+            continue;
+        };
+        let mut parsed = Vec::new();
+        for (op, operand) in ops.iter() {
+            let op: String = op.extract()?;
+            if op.eq_ignore_ascii_case("between") {
+                let pair: Vec<Bound<'_, PyAny>> = operand.extract().map_err(|_| {
+                    PyValueError::new_err(format!(
+                        "filter '{column}': between takes a (low, high) pair"
+                    ))
+                })?;
+                if pair.len() != 2 {
+                    return Err(PyValueError::new_err(format!(
+                        "filter '{column}': between takes a (low, high) pair"
+                    )));
+                }
+                parsed.push((op, py_to_value(&pair[0])?, Some(py_to_value(&pair[1])?)));
+            } else {
+                parsed.push((op, py_to_value(&operand)?, None));
+            }
+        }
+        elitesql_core::jsonio::push_range_filters(&column, &parsed, &mut ranges)
+            .map_err(map_err)?;
+    }
+    Ok(((!equal.is_empty()).then_some(equal), ranges))
+}
+
+/// `highlight=True` or a dict with any of start/stop/max_words/ellipsis.
+fn py_highlight(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<HighlightOptions>> {
+    let Some(obj) = obj else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if obj.is_instance_of::<PyBool>() {
+        return Ok(obj.extract::<bool>()?.then(HighlightOptions::default));
+    }
+    let dict = obj
+        .cast::<PyDict>()
+        .map_err(|_| PyTypeError::new_err("highlight must be a bool or a dict"))?;
+    let mut options = HighlightOptions::default();
+    for (k, v) in dict.iter() {
+        let key: String = k.extract()?;
+        match key.as_str() {
+            "start" => options.start = v.extract()?,
+            "stop" => options.stop = v.extract()?,
+            "ellipsis" => options.ellipsis = v.extract()?,
+            "max_words" => {
+                options.max_words = v.extract()?;
+                if options.max_words == 0 {
+                    return Err(PyValueError::new_err(
+                        "highlight max_words must be positive",
+                    ));
+                }
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "unknown highlight option '{other}'"
+                )))
+            }
+        }
+    }
+    Ok(Some(options))
 }
 
 fn output_to_py<'py>(py: Python<'py>, out: QueryOutput) -> PyResult<Bound<'py, PyDict>> {
@@ -598,9 +688,22 @@ impl NativeDb {
             .map_err(map_err)
     }
 
-    fn create_text_index(&self, py: Python<'_>, table: &str, column: &str) -> PyResult<()> {
+    #[pyo3(signature = (table, column, language=None, positions=None))]
+    fn create_text_index(
+        &self,
+        py: Python<'_>,
+        table: &str,
+        column: &str,
+        language: Option<&str>,
+        positions: Option<bool>,
+    ) -> PyResult<()> {
         let db = self.get_db()?;
-        py.detach(|| db.create_text_index(table, column))
+        let mut options =
+            TextIndexOptions::for_analyzer(TextAnalyzer::from_language(language).map_err(map_err)?);
+        if let Some(positions) = positions {
+            options.positions = positions;
+        }
+        py.detach(|| db.create_text_index_with(table, column, options))
             .map_err(map_err)
     }
 
@@ -619,10 +722,11 @@ impl NativeDb {
     ) -> PyResult<Bound<'py, PyList>> {
         let db = self.get_db()?;
         let qvec = py_to_f32_vec(vector)?;
-        let filter_rec = filter.map(py_dict_to_record).transpose()?;
+        let (filter_rec, ranges) = py_filter(filter)?;
         let opts = VectorSearchOptions {
             ef_search,
             filter: filter_rec,
+            ranges,
         };
         let hits = py
             .detach(|| db.search_vector(table, column, &qvec, top_k, &opts))
@@ -640,7 +744,7 @@ impl NativeDb {
 
     // The arguments mirror the Python method's keyword arguments.
     #[allow(clippy::too_many_arguments)]
-    #[pyo3(signature = (table, column, query, top_k=10, filter=None, columns=None))]
+    #[pyo3(signature = (table, column, query, top_k=10, filter=None, columns=None, match_all=false, highlight=None))]
     fn search_text<'py>(
         &self,
         py: Python<'py>,
@@ -650,20 +754,20 @@ impl NativeDb {
         top_k: usize,
         filter: Option<&Bound<'py, PyDict>>,
         columns: Option<Vec<String>>,
+        match_all: bool,
+        highlight: Option<&Bound<'py, PyAny>>,
     ) -> PyResult<Bound<'py, PyList>> {
         let db = self.get_db()?;
-        let filter_rec = filter.map(py_dict_to_record).transpose()?;
+        let (filter_rec, ranges) = py_filter(filter)?;
+        let options = TextSearchOptions {
+            filter: filter_rec,
+            ranges,
+            columns,
+            match_all,
+            highlight: py_highlight(highlight)?,
+        };
         let hits = py
-            .detach(|| {
-                db.search_text_columns(
-                    table,
-                    column,
-                    query,
-                    top_k,
-                    filter_rec.as_ref(),
-                    columns.as_deref(),
-                )
-            })
+            .detach(|| db.search_text_with(table, column, query, top_k, &options))
             .map_err(map_err)?;
         let out = PyList::empty(py);
         for hit in &hits {
@@ -671,12 +775,15 @@ impl NativeDb {
             d.set_item("id", &hit.id)?;
             d.set_item("score", f64::from(hit.score))?;
             d.set_item("record", record_to_py(py, &hit.record)?)?;
+            if let Some(snippet) = &hit.snippet {
+                d.set_item("snippet", snippet)?;
+            }
             out.append(d)?;
         }
         Ok(out)
     }
 
-    #[pyo3(signature = (table, text=None, vector=None, top_k=10, filter=None, ef_search=None))]
+    #[pyo3(signature = (table, text=None, vector=None, top_k=10, filter=None, ef_search=None, match_all=false))]
     #[allow(clippy::too_many_arguments)]
     fn search_hybrid<'py>(
         &self,
@@ -687,9 +794,10 @@ impl NativeDb {
         top_k: usize,
         filter: Option<&Bound<'py, PyDict>>,
         ef_search: Option<usize>,
+        match_all: bool,
     ) -> PyResult<Bound<'py, PyList>> {
         let db = self.get_db()?;
-        let filter_rec = filter.map(py_dict_to_record).transpose()?;
+        let (filter_rec, ranges) = py_filter(filter)?;
         let vec_pair = match vector {
             Some((col, vobj)) => Some((col, py_to_f32_vec(&vobj)?)),
             None => None,
@@ -702,6 +810,8 @@ impl NativeDb {
                     top_k,
                     filter: filter_rec,
                     ef_search,
+                    ranges,
+                    match_all,
                 };
                 db.search_hybrid(table, &query)
             })

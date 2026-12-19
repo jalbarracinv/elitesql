@@ -27,7 +27,9 @@ from . import (
     EliteSQLError,
     _decode_record,
     _decode_result,
+    _encode_filter,
     _encode_param,
+    _highlight_param,
     _encode_params,
 )
 
@@ -124,8 +126,14 @@ class AsyncEliteSQL:
             quantized,
         )
 
-    async def create_text_index(self, table: str, column: str) -> None:
-        await self._run(self._db.create_text_index, table, column)
+    async def create_text_index(
+        self,
+        table: str,
+        column: str,
+        language: Optional[str] = None,
+        positions: Optional[bool] = None,
+    ) -> None:
+        await self._run(self._db.create_text_index, table, column, language, positions)
 
     async def search_vector(
         self,
@@ -148,9 +156,12 @@ class AsyncEliteSQL:
         top_k: int = 10,
         filter: Optional[dict[str, Any]] = None,
         columns: Optional[list[str]] = None,
+        match_all: bool = False,
+        highlight: Any = None,
     ) -> list[dict[str, Any]]:
         return await self._run(
-            self._db.search_text, table, column, query, top_k, filter, columns
+            self._db.search_text, table, column, query, top_k, filter, columns,
+            match_all, highlight,
         )
 
     async def search_hybrid(
@@ -161,9 +172,10 @@ class AsyncEliteSQL:
         top_k: int = 10,
         filter: Optional[dict[str, Any]] = None,
         ef_search: Optional[int] = None,
+        match_all: bool = False,
     ) -> list[dict[str, Any]]:
         return await self._run(
-            self._db.search_hybrid, table, text, vector, top_k, filter, ef_search
+            self._db.search_hybrid, table, text, vector, top_k, ef_search, filter, match_all
         )
 
     async def checkpoint(self) -> None:
@@ -509,8 +521,19 @@ class AsyncSidecarClient:
             req["ef_search"] = ef_search
         await self._call(req)
 
-    async def create_text_index(self, table: str, column: str) -> None:
-        await self._call({"op": "create_text_index", "table": table, "column": column})
+    async def create_text_index(
+        self,
+        table: str,
+        column: str,
+        language: Optional[str] = None,
+        positions: Optional[bool] = None,
+    ) -> None:
+        req: dict[str, Any] = {"op": "create_text_index", "table": table, "column": column}
+        if language is not None:
+            req["language"] = language
+        if positions is not None:
+            req["positions"] = bool(positions)
+        await self._call(req)
 
     async def search_vector(
         self,
@@ -529,10 +552,10 @@ class AsyncSidecarClient:
             "top_k": top_k,
         }
         if filter is not None:
-            req["filter"] = {k: _encode_param(v) for k, v in filter.items()}
+            req["filter"] = _encode_filter(filter)
         if ef_search is not None:
             req["ef_search"] = ef_search
-        hits = await self._call(req)
+        hits = (await self._call(req))["hits"]
         return [{**h, "record": _decode_record(h["record"])} for h in hits]
 
     async def search_text(
@@ -543,6 +566,8 @@ class AsyncSidecarClient:
         top_k: int = 10,
         filter: Optional[dict[str, Any]] = None,
         columns: Optional[list[str]] = None,
+        match_all: bool = False,
+        highlight: Any = None,
     ) -> list[dict[str, Any]]:
         req: dict[str, Any] = {
             "op": "search_text",
@@ -551,11 +576,16 @@ class AsyncSidecarClient:
             "query": query,
             "top_k": top_k,
         }
+        if match_all:
+            req["match_all"] = True
+        highlight = _highlight_param(highlight)
+        if highlight is not None:
+            req["highlight"] = highlight
         if filter is not None:
-            req["filter"] = {k: _encode_param(v) for k, v in filter.items()}
+            req["filter"] = _encode_filter(filter)
         if columns is not None:
             req["columns"] = list(columns)
-        hits = await self._call(req)
+        hits = (await self._call(req))["hits"]
         return [{**h, "record": _decode_record(h["record"])} for h in hits]
 
     async def search_hybrid(
@@ -566,18 +596,22 @@ class AsyncSidecarClient:
         top_k: int = 10,
         filter: Optional[dict[str, Any]] = None,
         ef_search: Optional[int] = None,
+        match_all: bool = False,
     ) -> list[dict[str, Any]]:
         req: dict[str, Any] = {"op": "search_hybrid", "table": table, "top_k": top_k}
+        # The sidecar expects {"text": {"column","query"}} and
+        # {"vector": {"column","vector"}}, as the sync client sends.
         if text is not None:
-            req["text_column"], req["text_query"] = text
+            req["text"] = {"column": text[0], "query": text[1]}
         if vector is not None:
-            req["vector_column"] = vector[0]
-            req["vector"] = _encode_vector_for_json(vector[1])
+            req["vector"] = {"column": vector[0], "vector": _encode_vector_for_json(vector[1])}
+        if match_all:
+            req["match_all"] = True
         if filter is not None:
-            req["filter"] = {k: _encode_param(v) for k, v in filter.items()}
+            req["filter"] = _encode_filter(filter)
         if ef_search is not None:
             req["ef_search"] = ef_search
-        hits = await self._call(req)
+        hits = (await self._call(req))["hits"]
         return [{**h, "record": _decode_record(h["record"])} for h in hits]
 
     async def checkpoint(self) -> None:

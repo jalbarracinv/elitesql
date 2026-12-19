@@ -26,6 +26,7 @@ mod sort;
 use sort::*;
 #[path = "values.rs"]
 mod values;
+pub(crate) use values::cmp_vals;
 use values::*;
 
 use std::cmp::Ordering;

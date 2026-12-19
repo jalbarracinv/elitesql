@@ -116,6 +116,8 @@ pub struct VectorSearchOptions {
     pub ef_search: Option<usize>,
     /// Equality filters on other columns of the record (metadata filter).
     pub filter: Option<crate::Record>,
+    /// Range conditions on other columns (`>=`, `<=`, `BETWEEN`…).
+    pub ranges: Vec<crate::RangeFilter>,
 }
 
 /// One vector search hit: lower `distance` is closer.
