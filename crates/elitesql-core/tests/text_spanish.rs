@@ -530,7 +530,10 @@ fn json_protocol_defaults_positions_by_analyzer() {
     create("plain", serde_json::json!({}));
     let def = |table: &str| db.table_schema(table).unwrap().text_indexes[0].clone();
     assert_eq!(def("segments").analyzer, TextAnalyzer::Spanish);
-    assert!(def("segments").positions, "a language analyzer stores positions by default");
+    assert!(
+        def("segments").positions,
+        "a language analyzer stores positions by default"
+    );
     assert_eq!(def("plain").analyzer, TextAnalyzer::Simple);
     assert!(!def("plain").positions);
     let error = elitesql_core::jsonio::create_text_index_json(
@@ -538,5 +541,7 @@ fn json_protocol_defaults_positions_by_analyzer() {
         &serde_json::json!({"table": "plain", "column": "station", "language": "fr"}),
     )
     .unwrap_err();
-    assert!(error.to_string().contains("unsupported text index language"));
+    assert!(error
+        .to_string()
+        .contains("unsupported text index language"));
 }

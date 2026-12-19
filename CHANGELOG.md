@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0-beta.3 (`0.2.0b3` on PyPI) — 2026-12-19
 
 Full-text search for Spanish, query operators, range filters and fragments.
 

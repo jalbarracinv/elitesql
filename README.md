@@ -4,7 +4,7 @@
 
 # EliteSQL
 
-> **Beta release `0.2.0-beta.2` (`0.2.0b2` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. Minor API refinements may still occur before 1.0.
+> **Beta release `0.2.0-beta.3` (`0.2.0b3` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: Spanish full-text search (accent folding, stop words, Snowball stems), phrase/exclusion/`OR` queries, range filters and highlighted fragments. Minor API refinements may still occur before 1.0.
 
 > **A tiny operational database for AI-native apps.**
 > Records, SQL, concurrent durable transactions, BM25, and native HNSW in one `pip install`.
@@ -39,6 +39,12 @@ db = EliteSQL("app.esql")
   zero sync drift between metadata and embeddings. With zero-copy PyO3 `float32`
   buffers (`numpy.ndarray` / `array('f')`), [filtered hybrid RAG](benchmark.md#filtered-hybrid-rag-10000-docs-20-workspaces-768-dim-float32)
   runs **22× faster** (vector) and **9.5× faster** (hybrid RRF) than SQLite.
+- **Full-text search that understands Spanish.** `create_text_index(...,
+  language="es")` folds accents (keeping `ñ`), drops stop words and stems with
+  Snowball, so `eleccion peru` finds *Elecciones en el Perú*. Queries take
+  `"phrases"`, `-exclusions`, `OR` and `match_all` (`websearch_to_tsquery`
+  semantics); filters take ranges (`{"started_at": {"between": (a, b)}}`); hits
+  can carry a highlighted `snippet`. See the [manual](manual.md#full-text-search-bm25).
 - **Fast native Python & `asyncio`.** The PyO3 extension releases the GIL on every
   call and eliminates JSON serialization overhead; `AsyncEliteSQL` and
   `AsyncSidecarClient` plug cleanly into FastAPI, Uvicorn, LangGraph, and MCP servers.
@@ -65,6 +71,7 @@ db = EliteSQL("app.esql")
 | Phase 5 | BM25 full-text, hybrid search (RRF), int8 vectors, blob chunking | Complete |
 | Cross-cutting | Database-wide memory governor, bounded SQL/index maintenance, typed SQL parameters | Complete |
 | Beta 0.2.0 | Native PyO3 extension, `asyncio` clients, all-in-one wheel (extension + `libelitesql` + CLI), graceful `SIGTERM` shutdown, incremental index recovery | Complete |
+| Beta 0.2.0-beta.3 | Spanish analyzer, phrase/exclusion/`OR` queries and positions, range filters, highlighted fragments | Complete |
 
 Verification covers Rust and doc tests (MVCC, recovery, sorted bulk loading, bounded-memory execution,
 compaction, salvage, backup/restore, randomized model, SQL and parameter suites,
