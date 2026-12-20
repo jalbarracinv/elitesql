@@ -854,6 +854,41 @@ impl NativeDb {
         py.detach(|| db.compact()).map_err(map_err)
     }
 
+    /// Online backup into the new directory `dst`; see `EliteSQL.backup`.
+    #[pyo3(signature = (dst, verify = true))]
+    fn backup<'py>(
+        &self,
+        py: Python<'py>,
+        dst: &str,
+        verify: bool,
+    ) -> PyResult<Bound<'py, PyDict>> {
+        let db = self.get_db()?;
+        let (report, warnings) = py
+            .detach(|| -> Result<_, Error> {
+                let report = db.backup(dst)?;
+                let warnings = if verify {
+                    let check = elitesql_core::check(dst)?;
+                    if !check.is_ok() {
+                        return Err(Error::Corrupt(format!(
+                            "backup written to {dst} but failed verification: {}",
+                            check.errors.join("; ")
+                        )));
+                    }
+                    check.warnings
+                } else {
+                    Vec::new()
+                };
+                Ok((report, warnings))
+            })
+            .map_err(map_err)?;
+        let d = PyDict::new(py);
+        d.set_item("tables", report.tables)?;
+        d.set_item("records", report.records)?;
+        d.set_item("verified", verify)?;
+        d.set_item("warnings", PyList::new(py, &warnings)?)?;
+        Ok(d)
+    }
+
     fn version(&self) -> &'static str {
         env!("CARGO_PKG_VERSION")
     }

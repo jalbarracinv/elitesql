@@ -12229,16 +12229,25 @@ pub(crate) fn acquire_lock(dir: &Path, shared: bool) -> Result<File> {
     }
 }
 
-fn lock_creation_destination(dir: &Path) -> Result<File> {
+/// The sibling file that serializes concurrent creators of `dir`. It persists
+/// after creation on purpose (see `backup::lock_destination`); only callers
+/// that own a never-reused name, such as a unique `.partial`, may remove it.
+pub(crate) fn creation_lock_path(dir: &Path) -> Result<PathBuf> {
     let parent = dir
         .parent()
         .filter(|path| !path.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    fs::create_dir_all(parent)?;
     let name = dir.file_name().ok_or_else(|| {
         Error::InvalidArgument(format!("invalid database path: {}", dir.display()))
     })?;
-    let path = parent.join(format!(".{}.elitesql-create-lock", name.to_string_lossy()));
+    Ok(parent.join(format!(".{}.elitesql-create-lock", name.to_string_lossy())))
+}
+
+fn lock_creation_destination(dir: &Path) -> Result<File> {
+    let path = creation_lock_path(dir)?;
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

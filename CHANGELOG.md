@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.2.0-beta.4 (`0.2.0b4` on PyPI) — 2026-12-20
+
+Online backups from Python.
+
+- Python: `EliteSQL.backup(dst, verify=True)` and `AsyncEliteSQL.backup`
+  take an online, snapshot-consistent backup from the process that holds the
+  database, so the application keeps reading and writing while it runs (only
+  DDL waits). The copy is checked like `elitesql backup`; a failed check
+  raises `CORRUPT`. Returns `{"tables", "records", "verified", "warnings"}`.
+  C ABI: `elitesql_backup`.
+- Fixed: every backup and repair left a `.<dst>.<ulid>.partial.elitesql-create-lock`
+  file next to the destination; with scheduled backups they piled up. The
+  per-destination `<dst>.elitesql-destination-lock` still persists on purpose.
+
 ## 0.2.0-beta.3 (`0.2.0b3` on PyPI) — 2026-12-19
 
 Full-text search for Spanish, query operators, range filters and fragments.

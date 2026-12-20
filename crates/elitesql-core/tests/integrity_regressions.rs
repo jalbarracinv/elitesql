@@ -1281,3 +1281,27 @@ fn an_interrupted_vector_build_is_rebuilt_not_loaded_partially() {
         "vectors missing after reopen: {missing:?}"
     );
 }
+
+#[test]
+fn backup_and_salvage_leave_no_partial_creation_lock_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("source");
+    let db = Db::create(&source).unwrap();
+    db.query("CREATE TABLE t(n int)").unwrap();
+    db.query("INSERT INTO t(n) VALUES(1)").unwrap();
+    // Repeated backups to fresh names must not accumulate leftovers.
+    for name in ["backup-1", "backup-2"] {
+        db.backup(dir.path().join(name)).unwrap();
+    }
+    drop(db);
+    elitesql_core::salvage(&source, dir.path().join("salvage")).unwrap();
+    let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".partial"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "leftover partial files: {leftovers:?}"
+    );
+}

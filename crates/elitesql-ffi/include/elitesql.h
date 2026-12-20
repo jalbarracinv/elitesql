@@ -116,6 +116,13 @@ uint32_t elitesql_snapshot_scan(EliteSql *db, EliteSqlSnapshot *snap,
 uint32_t elitesql_checkpoint(EliteSql *db);
 uint32_t elitesql_compact(EliteSql *db);
 
+/* Online backup into a new directory `dst` (must not exist): a
+ * snapshot-consistent copy while writers keep committing (DDL waits).
+ * verify != 0 checks the copy and fails with CORRUPT if the check finds
+ * errors. Result: {"tables","records","verified","warnings":[..]}. */
+uint32_t elitesql_backup(EliteSql *db, const char *dst, int32_t verify,
+                         char **report_json);
+
 /* Health: {"writable","fenced","last_maintenance_error","version"}. A fenced
  * database refuses writes until it is reopened; reads keep working. */
 uint32_t elitesql_health(EliteSql *db, char **result_json);

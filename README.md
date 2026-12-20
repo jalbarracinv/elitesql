@@ -4,7 +4,7 @@
 
 # EliteSQL
 
-> **Beta release `0.2.0-beta.3` (`0.2.0b3` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: Spanish full-text search (accent folding, stop words, Snowball stems), phrase/exclusion/`OR` queries, range filters and highlighted fragments. Minor API refinements may still occur before 1.0.
+> **Beta release `0.2.0-beta.4` (`0.2.0b4` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: online backups from Python (`db.backup(path)`) while the application keeps reading and writing. Minor API refinements may still occur before 1.0.
 
 > **A tiny operational database for AI-native apps.**
 > Records, SQL, concurrent durable transactions, BM25, and native HNSW in one `pip install`.
@@ -72,6 +72,7 @@ db = EliteSQL("app.esql")
 | Cross-cutting | Database-wide memory governor, bounded SQL/index maintenance, typed SQL parameters | Complete |
 | Beta 0.2.0 | Native PyO3 extension, `asyncio` clients, all-in-one wheel (extension + `libelitesql` + CLI), graceful `SIGTERM` shutdown, incremental index recovery | Complete |
 | Beta 0.2.0-beta.3 | Spanish analyzer, phrase/exclusion/`OR` queries and positions, range filters, highlighted fragments | Complete |
+| Beta 0.2.0-beta.4 | Online backup from Python and the C ABI (`db.backup`), no leftover lock files after backup/repair | Complete |
 
 Verification covers Rust and doc tests (MVCC, recovery, sorted bulk loading, bounded-memory execution,
 compaction, salvage, backup/restore, randomized model, SQL and parameter suites,
@@ -447,6 +448,21 @@ elitesql version
 
 The interactive shell buffers SQL across lines until it finds a terminating
 `;` outside string literals, `--` comments, and `/* ... */` comments.
+
+`elitesql backup` opens the database itself, so it fails with
+`DATABASE_LOCKED` while your application holds it. To back up without
+stopping the application, call the backup from the process that owns the
+database. Readers and writers keep going during the copy; only DDL waits:
+
+```python
+report = db.backup(f"/backups/app-{date.today()}.esql")  # also: await adb.backup(...)
+# {"tables": 3, "records": 120431, "verified": True, "warnings": []}
+```
+
+The destination must not exist. The copy holds exactly what was committed
+when the call began, is checked like `elitesql backup` (a failed check raises
+`CORRUPT`; `verify=False` skips it) and is restored with `elitesql restore`.
+Rust: `Db::backup`; C ABI: `elitesql_backup`.
 
 Opening never creates a database on its own — `--create` does, once. A single
 argument that is not a subcommand is read as a database path, so without this a

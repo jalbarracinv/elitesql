@@ -188,6 +188,10 @@ class AsyncEliteSQL:
     async def compact(self) -> None:
         await self._run(self._db.compact)
 
+    async def backup(self, dst: str | os.PathLike, verify: bool = True) -> dict[str, Any]:
+        """See ``EliteSQL.backup()``; runs on the executor, the loop stays free."""
+        return await self._run(self._db.backup, dst, verify)
+
     def transaction(self) -> "AsyncTransaction":
         return AsyncTransaction(self._db, self._executor)
 

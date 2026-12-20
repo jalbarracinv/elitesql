@@ -12,7 +12,8 @@ use ulid::Ulid;
 
 use crate::check::check;
 use crate::db::{
-    acquire_lock, Db, DbOptions, BLOBS_DIR, CATALOG_FILE, LOCK_FILE, MARKER_FILE, SEGMENTS_DIR,
+    acquire_lock, creation_lock_path, Db, DbOptions, BLOBS_DIR, CATALOG_FILE, LOCK_FILE,
+    MARKER_FILE, SEGMENTS_DIR,
 };
 use crate::ddl::DDL_FILE;
 use crate::error::{Error, Result};
@@ -120,6 +121,7 @@ impl Db {
             out.restore_identity_high_water(&identities)?;
             Ok(report)
         })();
+        remove_partial_creation_lock(&partial);
 
         match result {
             Ok(report) => {
@@ -238,6 +240,15 @@ pub fn restore(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<RestoreRe
         )));
     }
     Ok(report)
+}
+
+/// `Db::create` on a unique `.partial` leaves its creation lock behind; the
+/// name is never reused, so drop it once the partial is no longer being
+/// created. Best effort: a leftover lock file holds no data.
+pub(crate) fn remove_partial_creation_lock(partial: &Path) {
+    if let Ok(lock) = creation_lock_path(partial) {
+        let _ = fs::remove_file(lock);
+    }
 }
 
 /// A private sibling next to the destination, so the final rename stays within

@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 # Kept equal to the Rust workspace version by scripts/check-versions.sh.
-__version__ = "0.2.0b3"
+__version__ = "0.2.0b4"
 
 __all__ = [
     "EliteSQL", "SidecarClient", "Snapshot", "Transaction", "SidecarTransaction", "Cursor",
@@ -245,6 +245,10 @@ def _configure(lib: ctypes.CDLL) -> None:
     lib.elitesql_checkpoint.argtypes = [ctypes.c_void_p]
     lib.elitesql_compact.restype = ctypes.c_uint32
     lib.elitesql_compact.argtypes = [ctypes.c_void_p]
+    lib.elitesql_backup.restype = ctypes.c_uint32
+    lib.elitesql_backup.argtypes = [
+        ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int32, ctypes.POINTER(ctypes.c_void_p),
+    ]
     lib.elitesql_health.restype = ctypes.c_uint32
     lib.elitesql_health.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)]
     lib.elitesql_check.restype = ctypes.c_uint32
@@ -911,6 +915,40 @@ class EliteSQL:
         with self._lease() as handle:
             status = self._lib.elitesql_compact(handle)
         _raise_if(self._lib, status)
+
+    def backup(self, dst: str | os.PathLike, verify: bool = True) -> dict[str, Any]:
+        """Online backup into the new directory ``dst`` (it must not exist).
+
+        The copy is logical and snapshot-consistent: it holds exactly what was
+        committed when the call began, while other threads keep reading and
+        writing. Only schema changes (DDL) wait until the copy ends. The copy
+        is written under a temporary name and renamed into place at the end,
+        so an interrupted backup never leaves a partial directory at ``dst``.
+        The GIL is released for the whole call; from ``asyncio`` use
+        ``AsyncEliteSQL.backup``.
+
+        With ``verify`` (default) the finished copy gets the same offline
+        integrity check as ``elitesql backup``; a failed check raises
+        ``EliteSQLError`` with code ``CORRUPT`` and leaves the copy on disk for
+        inspection. Restore with ``elitesql restore <backup> <new-path>``.
+
+        Returns ``{"tables": int, "records": int, "verified": bool,
+        "warnings": [str, ...]}``.
+        """
+        target = os.fspath(dst)
+        native = self._native
+        if native is not None:
+            try:
+                return dict(native.backup(target, verify=verify))
+            except RuntimeError as exc:
+                _rethrow_native(exc)
+        out = ctypes.c_void_p()
+        with self._lease() as handle:
+            status = self._lib.elitesql_backup(
+                handle, target.encode(), 1 if verify else 0, ctypes.byref(out)
+            )
+        _raise_if(self._lib, status)
+        return json.loads(_take_string(self._lib, out))
 
     def health(self) -> dict[str, Any]:
         """Whether the database still accepts writes, for a health endpoint.

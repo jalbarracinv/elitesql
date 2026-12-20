@@ -748,6 +748,54 @@ pub unsafe extern "C" fn elitesql_compact(db: *mut EliteSql) -> u32 {
     })
 }
 
+/// Online backup: a snapshot-consistent logical copy of the open database
+/// into a brand-new directory `dst` (must not exist). Concurrent writers keep
+/// committing; only DDL waits until the copy ends. With `verify` nonzero the
+/// finished copy is checked offline and a failed check is reported as
+/// CORRUPT (the copy stays on disk for inspection). Result:
+/// {"tables","records","verified","warnings":[..]}.
+///
+/// # Safety
+/// `db` must be a valid handle; `dst` valid NUL-terminated UTF-8;
+/// `report_json` valid.
+#[no_mangle]
+pub unsafe extern "C" fn elitesql_backup(
+    db: *mut EliteSql,
+    dst: *const c_char,
+    verify: i32,
+    report_json: *mut *mut c_char,
+) -> u32 {
+    guard(|| {
+        let handle = unsafe { db_ref(db)? };
+        let dst = unsafe { cstr(dst)? };
+        let report = handle.db.backup(dst)?;
+        let warnings = if verify != 0 {
+            verify_backup(dst)?
+        } else {
+            Vec::new()
+        };
+        let j = serde_json::json!({
+            "tables": report.tables,
+            "records": report.records,
+            "verified": verify != 0,
+            "warnings": warnings,
+        });
+        out_string(report_json, j.to_string())
+    })
+}
+
+/// Offline check of a finished backup: its warnings, or CORRUPT on errors.
+fn verify_backup(dst: &str) -> Result<Vec<String>, Error> {
+    let check = elitesql_core::check(dst)?;
+    if !check.is_ok() {
+        return Err(Error::Corrupt(format!(
+            "backup written to {dst} but failed verification: {}",
+            check.errors.join("; ")
+        )));
+    }
+    Ok(check.warnings)
+}
+
 /// Offline integrity check of a database directory (do not run while the
 /// database is open elsewhere). Result: {"ok":bool,"errors":[..],
 /// "warnings":[..],"used_manifest_prev":bool}.

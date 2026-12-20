@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use crate::backup::{lock_destination, parent_of, partial_path};
+use crate::backup::{lock_destination, parent_of, partial_path, remove_partial_creation_lock};
 use crate::db::{acquire_lock, decode_record_for, Db, CATALOG_FILE, SEGMENTS_DIR};
 use crate::error::{Error, Result};
 use crate::manifest::fsync_dir;
@@ -236,6 +236,7 @@ pub fn salvage(src: impl AsRef<Path>, dst: impl AsRef<Path>) -> Result<SalvageRe
         drop(out);
         Ok(())
     })();
+    remove_partial_creation_lock(&partial);
     if let Err(error) = rebuilt {
         let _ = fs::remove_dir_all(&partial);
         return Err(error);
