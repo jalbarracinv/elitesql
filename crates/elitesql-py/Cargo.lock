@@ -31,7 +31,7 @@ dependencies = [
 
 [[package]]
 name = "elitesql-core"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "crc32fast",
  "libc",
@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "elitesql-py"
-version = "0.2.0-beta.4"
+version = "0.2.0-beta.5"
 dependencies = [
  "elitesql-core",
  "pyo3",

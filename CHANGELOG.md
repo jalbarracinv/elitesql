@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0-beta.5 (`0.2.0b5` on PyPI) — 2026-12-20
+
+Online backups through the sidecar.
 
 - Sidecar: online backups without stopping `elitesql serve`. Start it with
   `--backup-dir <dir>` and send `{"op":"backup","name":"...","verify"?:true}`

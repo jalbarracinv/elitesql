@@ -4,7 +4,7 @@
 
 # EliteSQL
 
-> **Beta release `0.2.0-beta.4` (`0.2.0b4` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: online backups from Python (`db.backup(path)`) while the application keeps reading and writing. Minor API refinements may still occur before 1.0.
+> **Beta release `0.2.0-beta.5` (`0.2.0b5` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: online backups while the application keeps reading and writing, embedded (`db.backup(path)`) and through the sidecar (`--backup-dir` and `SidecarClient.backup(name)`). Minor API refinements may still occur before 1.0.
 
 > **A tiny operational database for AI-native apps.**
 > Records, SQL, concurrent durable transactions, BM25, and native HNSW in one `pip install`.
@@ -73,6 +73,7 @@ db = EliteSQL("app.esql")
 | Beta 0.2.0 | Native PyO3 extension, `asyncio` clients, all-in-one wheel (extension + `libelitesql` + CLI), graceful `SIGTERM` shutdown, incremental index recovery | Complete |
 | Beta 0.2.0-beta.3 | Spanish analyzer, phrase/exclusion/`OR` queries and positions, range filters, highlighted fragments | Complete |
 | Beta 0.2.0-beta.4 | Online backup from Python and the C ABI (`db.backup`), no leftover lock files after backup/repair | Complete |
+| Beta 0.2.0-beta.5 | Online backup through the sidecar (`--backup-dir`, `backup` op, `SidecarClient.backup`) | Complete |
 
 Verification covers Rust and doc tests (MVCC, recovery, sorted bulk loading, bounded-memory execution,
 compaction, salvage, backup/restore, randomized model, SQL and parameter suites,
