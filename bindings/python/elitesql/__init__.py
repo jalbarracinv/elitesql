@@ -1619,6 +1619,26 @@ class SidecarClient:
     def compact(self) -> None:
         self._call({"op": "compact"})
 
+    def backup(self, name: str, verify: bool = True) -> dict[str, Any]:
+        """Online backup of the sidecar's database, taken by the server.
+
+        Same copy as ``EliteSQL.backup``, made by the process that owns the
+        database, so nothing has to stop: other clients keep reading and
+        writing, only schema changes (DDL) wait until it ends. The server
+        writes it to ``<--backup-dir>/<name>``: start ``elitesql serve`` with
+        ``--backup-dir <dir>`` (the op is refused without it). ``name`` is a
+        plain name (letters, digits, ``-``, ``_``, ``.``), never a path, and
+        must not exist yet.
+
+        The call waits for the whole copy: give this client a ``timeout``
+        that covers it, or none. A timeout does not cancel the backup on the
+        server; it only loses the answer.
+
+        Returns ``{"path": str, "tables": int, "records": int,
+        "verified": bool, "warnings": [str, ...]}``.
+        """
+        return dict(self._call({"op": "backup", "name": name, "verify": bool(verify)}))
+
 
 class SidecarQueryCursor:
     """Bounded-memory rows pulled from ``query_open/query_next``.

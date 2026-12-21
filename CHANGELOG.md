@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Sidecar: online backups without stopping `elitesql serve`. Start it with
+  `--backup-dir <dir>` and send `{"op":"backup","name":"...","verify"?:true}`
+  (Python: `SidecarClient.backup(name)` and `AsyncSidecarClient.backup`).
+  The server writes the same verified, snapshot-consistent copy as
+  `EliteSQL.backup` into `<dir>/<name>`; clients name a backup, never a path,
+  and the op is refused when the server has no `--backup-dir` or a
+  transaction or cursor is open on the connection. Returns
+  `{"path", "tables", "records", "verified", "warnings"}`.
+
 ## 0.2.0-beta.4 (`0.2.0b4` on PyPI) — 2026-12-20
 
 Online backups from Python.

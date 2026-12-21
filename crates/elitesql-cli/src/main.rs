@@ -67,6 +67,11 @@ SERVE OPTIONS:
   --txn-timeout <seconds>            roll back a transaction or cursor idle
                                      this long (default 30); its next request
                                      gets code 21 on the same connection
+  --backup-dir <dir>                 allow the backup op: online
+                                     backups, without stopping the server,
+                                     into <dir>/<name> (the directory must
+                                     exist; clients name a backup, never a
+                                     path). Without it the op is refused
 
 GLOBAL OPTIONS:
   --memory-mib <n>                   engine memory envelope (default 384). The
@@ -426,6 +431,7 @@ fn run_command(args: &mut Vec<String>) -> Result<ExitCode, String> {
                 .map(|value| seconds("--txn-timeout", value))
                 .transpose()?
                 .unwrap_or(serve::ServeOptions::default().txn_timeout);
+            let backup_dir = take_option(&mut args, "--backup-dir")?.map(std::path::PathBuf::from);
             let mut opts = opts;
             if let Some(value) = take_option(&mut args, "--max-concurrent-statements")? {
                 opts.max_concurrent_statements = value.parse::<usize>().map_err(|_| {
@@ -464,6 +470,7 @@ fn run_command(args: &mut Vec<String>) -> Result<ExitCode, String> {
                     exit_on_fence,
                     idle_timeout,
                     txn_timeout,
+                    backup_dir,
                 },
             )?;
             Ok(ExitCode::SUCCESS)

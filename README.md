@@ -464,6 +464,18 @@ when the call began, is checked like `elitesql backup` (a failed check raises
 `CORRUPT`; `verify=False` skips it) and is restored with `elitesql restore`.
 Rust: `Db::backup`; C ABI: `elitesql_backup`.
 
+When `elitesql serve` owns the database, ask the server for the backup. Start
+it with `--backup-dir <dir>` (an existing directory; without it the op is
+refused) and name the backup; clients never choose a path:
+
+```python
+report = SidecarClient("/run/app/db.sock").backup(f"app-{date.today()}")  # also AsyncSidecarClient
+# {"path": "/backups/app-2026-12-20", "tables": 3, "records": 120431, "verified": True, "warnings": []}
+```
+
+Protocol: `{"op":"backup","name":"...","verify"?:true}`. The call waits for the
+whole copy, so the client's `timeout` must cover it.
+
 Opening never creates a database on its own — `--create` does, once. A single
 argument that is not a subcommand is read as a database path, so without this a
 mistyped subcommand (`elitesql versio`) would silently leave a database

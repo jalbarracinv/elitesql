@@ -621,6 +621,10 @@ class AsyncSidecarClient:
     async def checkpoint(self) -> None:
         await self._call({"op": "checkpoint"})
 
+    async def backup(self, name: str, verify: bool = True) -> dict[str, Any]:
+        """See ``SidecarClient.backup()``."""
+        return dict(await self._call({"op": "backup", "name": name, "verify": bool(verify)}))
+
     async def compact(self) -> None:
         await self._call({"op": "compact"})
 

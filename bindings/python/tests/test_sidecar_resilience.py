@@ -24,7 +24,7 @@ sys.path.insert(0, str(PYTHON_BINDING))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from _support import require  # noqa: E402
-from elitesql import AsyncSidecarClient, EliteSQLError, SidecarClient  # noqa: E402
+from elitesql import AsyncSidecarClient, EliteSQL, EliteSQLError, SidecarClient  # noqa: E402
 
 DEADLINE = 15.0
 
@@ -252,6 +252,65 @@ class RealSidecar:
 
 
 class RealSidecarTests(unittest.TestCase):
+    def test_backup_runs_while_other_clients_keep_writing(self):
+        backups = tempfile.TemporaryDirectory()
+        self.addCleanup(backups.cleanup)
+        server = RealSidecar(self, extra=["--backup-dir", backups.name]).start()
+        self.addCleanup(server.cleanup)
+        client = SidecarClient(server.sock, timeout=60)
+        self.addCleanup(client.close)
+        client.query("CREATE TABLE docs (n int64 NOT NULL, body text)")
+        with client.transaction() as tx:
+            for n in range(3_000):
+                tx.insert("docs", {"n": n, "body": "x" * 200})
+
+        stop = threading.Event()
+        written = []
+
+        def writer():
+            other = SidecarClient(server.sock, timeout=60)
+            n = 10_000
+            try:
+                while not stop.is_set():
+                    other.query("INSERT INTO docs (n, body) VALUES (?, 'w')", [n])
+                    written.append(n)
+                    n += 1
+            finally:
+                other.close()
+
+        thread = threading.Thread(target=writer)
+        thread.start()
+        try:
+            report = client.backup("nightly")
+        finally:
+            stop.set()
+            thread.join(DEADLINE)
+        self.assertTrue(written, "the writer made no progress")
+        self.assertTrue(report["verified"])
+        self.assertGreaterEqual(report["records"], 3_000)
+        self.assertEqual(Path(report["path"]).name, "nightly")
+        # The copy holds one committed point: every seeded row, and writer
+        # rows only from before the backup began.
+        with EliteSQL(report["path"]) as copy:
+            rows = copy.query("SELECT count(*) AS n FROM docs")["rows"][0][0]
+        self.assertEqual(rows, report["records"])
+        self.assertTrue(client.health()["writable"])
+
+        with self.assertRaises(EliteSQLError) as again:
+            client.backup("nightly")
+        self.assertIn("already exists", str(again.exception))
+        with self.assertRaises(EliteSQLError):
+            client.backup("../outside")
+
+    def test_backup_is_refused_without_a_backup_dir(self):
+        server = RealSidecar(self).start()
+        self.addCleanup(server.cleanup)
+        client = SidecarClient(server.sock, timeout=10)
+        self.addCleanup(client.close)
+        with self.assertRaises(EliteSQLError) as raised:
+            client.backup("b")
+        self.assertIn("--backup-dir", str(raised.exception))
+
     def test_async_tcp_lazy_connect_with_token(self):
         server = RealSidecar(self, tcp=True).start()
         self.addCleanup(server.cleanup)

@@ -13,6 +13,7 @@
 //!   -> {"op":"query_next","max_rows"?:512} | {"op":"query_close"}
 //!   -> {"op":"search_vector","table":...,"column":...,"vector":[...],...}
 //!   -> {"op":"checkpoint"} | {"op":"compact"} | {"op":"ping"}
+//!   -> {"op":"backup","name":"...","verify"?:true}   (needs --backup-dir)
 //!   <- {"ok":true,"result":...}
 //!   <- {"ok":false,"code":N,"error":"..."}
 //!
@@ -37,6 +38,7 @@ use std::net::{TcpListener, TcpStream};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -168,6 +170,9 @@ pub struct ServeOptions {
     /// before it is rolled back (the connection stays open and the next
     /// request is answered with code 21).
     pub txn_timeout: Duration,
+    /// Directory where the `backup` op may write. `None` disables the op:
+    /// a client must never choose an arbitrary path for the server to write.
+    pub backup_dir: Option<PathBuf>,
 }
 
 impl Default for ServeOptions {
@@ -180,17 +185,19 @@ impl Default for ServeOptions {
             exit_on_fence: false,
             idle_timeout: None,
             txn_timeout: SIDECAR_TXN_TIMEOUT,
+            backup_dir: None,
         }
     }
 }
 
 /// What one connection needs to know about the server's limits.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct ConnConfig {
     txn_timeout: Duration,
     auth_timeout: Duration,
     idle_timeout: Option<Duration>,
     exit_on_fence: bool,
+    backup_dir: Option<Arc<Path>>,
 }
 
 impl ConnConfig {
@@ -200,6 +207,7 @@ impl ConnConfig {
             auth_timeout: SIDECAR_AUTH_TIMEOUT,
             idle_timeout: options.idle_timeout,
             exit_on_fence: options.exit_on_fence,
+            backup_dir: options.backup_dir.as_deref().map(Arc::from),
         }
     }
 }
@@ -418,6 +426,9 @@ pub fn serve(db: Db, options: ServeOptions) -> Result<(), String> {
     HANDLER_PANICS.store(0, Ordering::Release);
     let mut options = options;
     options.max_connections = descriptor_capped_connections(options.max_connections.max(1));
+    if let Some(dir) = options.backup_dir.take() {
+        options.backup_dir = Some(checked_backup_dir(&dir)?);
+    }
     let db = Arc::new(db);
     let live = Arc::new(AtomicUsize::new(0));
     let result = match (&options.socket_path, &options.tcp) {
@@ -436,6 +447,17 @@ pub fn serve(db: Db, options: ServeOptions) -> Result<(), String> {
         Some(reason) => Err(reason),
         None => Ok(()),
     }
+}
+
+/// The backup directory must exist when the server starts: creating it
+/// silently would hide a mistyped path until the first backup is needed.
+fn checked_backup_dir(dir: &Path) -> Result<PathBuf, String> {
+    let resolved =
+        std::fs::canonicalize(dir).map_err(|e| format!("--backup-dir {}: {e}", dir.display()))?;
+    if !resolved.is_dir() {
+        return Err(format!("--backup-dir {} is not a directory", dir.display()));
+    }
+    Ok(resolved)
 }
 
 fn drain_and_close(db: Arc<Db>, live: &AtomicUsize) {
@@ -560,16 +582,17 @@ fn accept_loop<L: Listener>(
                 let slot = LiveSlot::take(&live);
                 let db = db.clone();
                 let auth = auth.clone();
+                let config = config.clone();
                 let spawned = std::thread::Builder::new()
                     .name("elitesql-conn".into())
                     .spawn(move || {
                         let _slot = slot;
                         let outcome =
                             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                handle_connection_with(db.clone(), stream, auth, config)
+                                handle_connection_with(db.clone(), stream, auth, config.clone())
                             }));
                         if let Err(panic) = outcome {
-                            contain_handler_panic(&db, config, panic.as_ref());
+                            contain_handler_panic(&db, &config, panic.as_ref());
                         }
                     });
                 if let Err(error) = spawned {
@@ -596,7 +619,7 @@ fn accept_loop<L: Listener>(
 /// transaction or cursor it held, were dropped while unwinding). The engine
 /// fences writes when the panic interrupted an operation holding one of its
 /// locks; `--exit-on-fence` then stops the server so a supervisor reopens it.
-fn contain_handler_panic(db: &Db, config: ConnConfig, panic: &(dyn std::any::Any + Send)) {
+fn contain_handler_panic(db: &Db, config: &ConnConfig, panic: &(dyn std::any::Any + Send)) {
     let message = panic
         .downcast_ref::<&str>()
         .map(|m| (*m).to_owned())
@@ -702,6 +725,7 @@ fn handle_connection_with_timeouts<S: Stream>(
             auth_timeout,
             idle_timeout: None,
             exit_on_fence: false,
+            backup_dir: None,
         },
     )
 }
@@ -834,7 +858,15 @@ fn handle_connection_with<S: Stream>(db: Arc<Db>, stream: S, auth: Auth, config:
             {
                 expired_response(&line, what)
             }
-            _ => dispatch_with_txn(&db, &line, &auth, &mut authenticated, &mut txn, &mut cursor),
+            _ => dispatch_with_txn(
+                &db,
+                &line,
+                &auth,
+                &mut authenticated,
+                &mut txn,
+                &mut cursor,
+                config.backup_dir.as_deref(),
+            ),
         };
         if authenticated && write_timeout != Some(Some(idle_timeout)) {
             if writer
@@ -1080,7 +1112,7 @@ fn read_request_line<S: Stream>(
 fn dispatch(db: &Db, line: &str, auth: &Auth, authenticated: &mut bool) -> J {
     let mut txn = None;
     let mut cursor = None;
-    dispatch_with_txn(db, line, auth, authenticated, &mut txn, &mut cursor)
+    dispatch_with_txn(db, line, auth, authenticated, &mut txn, &mut cursor, None)
 }
 
 fn dispatch_with_txn<'db>(
@@ -1090,6 +1122,7 @@ fn dispatch_with_txn<'db>(
     authenticated: &mut bool,
     txn: &mut Option<Txn>,
     cursor: &mut Option<SidecarCursor<'db>>,
+    backup_dir: Option<&Path>,
 ) -> J {
     let request: J = match serde_json::from_str(line) {
         Ok(j) => j,
@@ -1134,7 +1167,7 @@ fn dispatch_with_txn<'db>(
             "authentication required: send {\"op\":\"auth\",\"token\":...} first",
         );
     }
-    handle_request(db, request, id, txn, cursor)
+    handle_request(db, request, id, txn, cursor, backup_dir)
 }
 
 fn handle_request<'db>(
@@ -1143,6 +1176,7 @@ fn handle_request<'db>(
     id: Option<J>,
     txn: &mut Option<Txn>,
     cursor: &mut Option<SidecarCursor<'db>>,
+    backup_dir: Option<&Path>,
 ) -> J {
     let op = request
         .get("op")
@@ -1352,6 +1386,10 @@ fn handle_request<'db>(
         },
         "checkpoint" => db.checkpoint().map(|()| json!(true)),
         "compact" => db.compact().map(|()| json!(true)),
+        "backup" if txn.is_some() || cursor.is_some() => Err(Error::InvalidArgument(
+            "finish the open transaction or cursor before a backup".into(),
+        )),
+        "backup" => sidecar_backup(db, &request, backup_dir),
         other => Err(elitesql_core::Error::InvalidArgument(format!(
             "unknown op '{other}'"
         ))),
@@ -1382,6 +1420,72 @@ fn handle_request<'db>(
         obj.insert("id".into(), id);
     }
     response
+}
+
+/// Longest backup name accepted, well under every filesystem's limit even
+/// with the `.<ulid>.partial` suffix the engine writes first.
+const MAX_BACKUP_NAME: usize = 128;
+
+/// `{"op":"backup","name":"...","verify"?:true}`: online backup of the served
+/// database into `<--backup-dir>/<name>`, which must not exist. It is the
+/// same snapshot-consistent copy as `Db::backup`, taken by the process that
+/// owns the database, so it needs no downtime: other connections keep
+/// reading and writing, only DDL waits until the copy ends. With `verify`
+/// (default) the finished copy gets the offline check of `elitesql backup`;
+/// a failed check answers CORRUPT and leaves the copy for inspection.
+///
+/// The client names the backup, never its path: the server writes only
+/// inside the directory its operator chose with `--backup-dir`.
+fn sidecar_backup(db: &Db, request: &J, backup_dir: Option<&Path>) -> Result<J, Error> {
+    let dir = backup_dir.ok_or_else(|| {
+        Error::InvalidArgument(
+            "backups are disabled on this server; start it with --backup-dir <dir>".into(),
+        )
+    })?;
+    let name = request
+        .get("name")
+        .and_then(|value| value.as_str())
+        .ok_or_else(|| Error::InvalidArgument("missing 'name'".into()))?;
+    let plain = !name.is_empty()
+        && name.len() <= MAX_BACKUP_NAME
+        && !name.starts_with('.')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if !plain {
+        return Err(Error::InvalidArgument(format!(
+            "backup name must be 1-{MAX_BACKUP_NAME} letters, digits, '-', '_' or '.', \
+             not starting with '.'"
+        )));
+    }
+    let verify = match request.get("verify") {
+        None | Some(J::Null) => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| Error::InvalidArgument("verify must be true or false".into()))?,
+    };
+    let dst = dir.join(name);
+    let report = db.backup(&dst)?;
+    let warnings = if verify {
+        let check = elitesql_core::check(&dst)?;
+        if !check.is_ok() {
+            return Err(Error::Corrupt(format!(
+                "backup written to {} but failed verification: {}",
+                dst.display(),
+                check.errors.join("; ")
+            )));
+        }
+        check.warnings
+    } else {
+        Vec::new()
+    };
+    Ok(json!({
+        "path": dst.to_string_lossy(),
+        "tables": report.tables,
+        "records": report.records,
+        "verified": verify,
+        "warnings": warnings,
+    }))
 }
 
 /// Cumulative engine counters as JSON (`{"op":"stats"}`). Durations are
@@ -1430,6 +1534,114 @@ fn stats_json(db: &Db) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn backup_request(db: &Db, request: J, backup_dir: Option<&Path>) -> J {
+        let mut authenticated = true;
+        let (mut txn, mut cursor) = (None, None);
+        dispatch_with_txn(
+            db,
+            &request.to_string(),
+            &Auth::Trusted,
+            &mut authenticated,
+            &mut txn,
+            &mut cursor,
+            backup_dir,
+        )
+    }
+
+    #[test]
+    fn backup_op_copies_the_served_database_while_it_stays_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let backups = dir.path().join("backups");
+        std::fs::create_dir(&backups).unwrap();
+        let db = Db::create(dir.path().join("live.esql")).unwrap();
+        db.query("CREATE TABLE t(n int)").unwrap();
+        db.query("INSERT INTO t (n) VALUES (1), (2), (3)").unwrap();
+
+        let response = backup_request(
+            &db,
+            json!({"op": "backup", "name": "day-1"}),
+            Some(&backups),
+        );
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["result"]["records"], 3);
+        assert_eq!(response["result"]["verified"], true);
+        assert_eq!(
+            response["result"]["path"],
+            backups.join("day-1").to_string_lossy().as_ref()
+        );
+
+        // The served database keeps accepting writes after the copy.
+        db.query("INSERT INTO t (n) VALUES (4)").unwrap();
+        let copy = Db::open(backups.join("day-1")).unwrap();
+        let out = copy.query("SELECT n FROM t").unwrap();
+        assert_eq!(
+            jsonio::output_to_json(&out)["rows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            3
+        );
+
+        // An existing destination is refused, never overwritten.
+        let again = backup_request(
+            &db,
+            json!({"op": "backup", "name": "day-1"}),
+            Some(&backups),
+        );
+        assert_eq!(again["ok"], false, "{again}");
+        assert!(
+            again["error"].as_str().unwrap().contains("already exists"),
+            "{again}"
+        );
+    }
+
+    #[test]
+    fn backup_op_needs_a_backup_dir_and_a_plain_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::create(dir.path().join("live.esql")).unwrap();
+        let disabled = backup_request(&db, json!({"op": "backup", "name": "b"}), None);
+        assert_eq!(disabled["ok"], false);
+        assert!(
+            disabled["error"].as_str().unwrap().contains("--backup-dir"),
+            "{disabled}"
+        );
+
+        for name in ["", "../escape", "a/b", ".hidden", "..", "/abs", "sp ace"] {
+            let response =
+                backup_request(&db, json!({"op": "backup", "name": name}), Some(dir.path()));
+            assert_eq!(response["ok"], false, "accepted {name:?}");
+            assert!(
+                response["error"].as_str().unwrap().contains("backup name"),
+                "{response}"
+            );
+        }
+        let response = backup_request(&db, json!({"op": "backup"}), Some(dir.path()));
+        assert!(
+            response["error"]
+                .as_str()
+                .unwrap()
+                .contains("missing 'name'"),
+            "{response}"
+        );
+        assert!(!dir.path().parent().unwrap().join("escape").exists());
+    }
+
+    #[test]
+    fn backup_dir_must_exist_at_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::create(dir.path().join("live.esql")).unwrap();
+        let err = serve(
+            db,
+            ServeOptions {
+                socket_path: Some(dir.path().join("s.sock").to_string_lossy().into_owned()),
+                backup_dir: Some(dir.path().join("missing")),
+                ..ServeOptions::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("--backup-dir"), "{err}");
+    }
 
     #[test]
     fn cursor_batches_fit_serialized_bytes_without_skipping_rows() {
@@ -1557,6 +1769,7 @@ mod tests {
             &mut authenticated,
             &mut transaction,
             &mut cursor,
+            None,
         );
         assert_eq!(opened["result"]["columns"], json!(["id", "n"]));
 
@@ -1569,6 +1782,7 @@ mod tests {
                 &mut authenticated,
                 &mut transaction,
                 &mut cursor,
+                None,
             );
             assert_eq!(batch["ok"], true, "{batch}");
             let returned = batch["result"]["rows"].as_array().unwrap();
@@ -1645,6 +1859,7 @@ mod tests {
                 authenticated,
                 txn,
                 &mut cursor,
+                None,
             )
         };
 
@@ -1988,6 +2203,7 @@ mod tests {
             json!({"op": "query", "sql": "SELECT n FROM t"}),
             json!({"op": "checkpoint"}),
             json!({"op": "compact"}),
+            json!({"op": "backup", "name": "b"}),
         ] {
             let response = dispatch(&db, &request.to_string(), &auth, &mut authenticated);
             assert_eq!(response["ok"], false, "for {request}");
