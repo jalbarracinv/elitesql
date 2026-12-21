@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0-beta.6 (`0.2.0b6` on PyPI) — 2026-12-21
+
+Vectors in binary over the sidecar.
 
 - Sidecar: vectors in binary. `query`, `query_open`/`query_next`,
   `query_in_txn`, `txn_get`, `txn_insert`, `search_vector`, `search_text` and

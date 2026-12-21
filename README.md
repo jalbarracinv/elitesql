@@ -4,7 +4,7 @@
 
 # EliteSQL
 
-> **Beta release `0.2.0-beta.5` (`0.2.0b5` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: online backups while the application keeps reading and writing, embedded (`db.backup(path)`) and through the sidecar (`--backup-dir` and `SidecarClient.backup(name)`). Minor API refinements may still occur before 1.0.
+> **Beta release `0.2.0-beta.6` (`0.2.0b6` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: vectors travel as binary over the sidecar (`vector_encoding="f16"` or `"f32"`, returned as `numpy` arrays), several times faster when pulling many embeddings. Minor API refinements may still occur before 1.0.
 
 > **A tiny operational database for AI-native apps.**
 > Records, SQL, concurrent durable transactions, BM25, and native HNSW in one `pip install`.
@@ -74,6 +74,7 @@ db = EliteSQL("app.esql")
 | Beta 0.2.0-beta.3 | Spanish analyzer, phrase/exclusion/`OR` queries and positions, range filters, highlighted fragments | Complete |
 | Beta 0.2.0-beta.4 | Online backup from Python and the C ABI (`db.backup`), no leftover lock files after backup/repair | Complete |
 | Beta 0.2.0-beta.5 | Online backup through the sidecar (`--backup-dir`, `backup` op, `SidecarClient.backup`) | Complete |
+| Beta 0.2.0-beta.6 | Binary vectors over the sidecar (`vector_encoding`), decoded rows from `SidecarClient.streaming_cursor` | Complete |
 
 Verification covers Rust and doc tests (MVCC, recovery, sorted bulk loading, bounded-memory execution,
 compaction, salvage, backup/restore, randomized model, SQL and parameter suites,
