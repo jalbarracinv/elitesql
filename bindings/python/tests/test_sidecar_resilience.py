@@ -252,6 +252,47 @@ class RealSidecar:
 
 
 class RealSidecarTests(unittest.TestCase):
+    def test_vectors_in_binary_and_cursor_rows_are_decoded(self):
+        import datetime as dt
+        server = RealSidecar(self).start()
+        self.addCleanup(server.cleanup)
+        client = SidecarClient(server.sock, timeout=30)
+        self.addCleanup(client.close)
+        client.query("CREATE TABLE docs (n int64 NOT NULL, at timestamp, emb vector(4))")
+        at = dt.datetime(2026, 12, 20, 15, 30, tzinfo=dt.timezone.utc)
+        for n in range(3):
+            client.query("INSERT INTO docs (n, at, emb) VALUES (?, ?, ?)", [n, at, [n, 0.5, -0.25, 1.0]])
+
+        # The streaming cursor decodes rows like query() (it returned raw tagged dicts).
+        rows = list(client.streaming_cursor("SELECT n, at, emb FROM docs", batch_rows=2))
+        self.assertEqual(rows[1], [1, at, [1.0, 0.5, -0.25, 1.0]])
+
+        try:
+            import numpy as np
+        except ImportError:
+            np = None
+        for encoding in ("f16", "f32"):
+            got = client.query("SELECT emb FROM docs WHERE n = 2", vector_encoding=encoding)["rows"][0][0]
+            self.assertEqual(list(map(float, got)), [2.0, 0.5, -0.25, 1.0])
+            if np is not None:
+                self.assertIsInstance(got, np.ndarray)
+                self.assertEqual(got.dtype, np.float32)
+            streamed = [r[0] for r in client.streaming_cursor("SELECT emb FROM docs", vector_encoding=encoding)]
+            self.assertEqual(sorted(float(v[0]) for v in streamed), [0.0, 1.0, 2.0])
+        with self.assertRaises(ValueError):
+            client.query("SELECT emb FROM docs", vector_encoding="f8")
+
+        async def run():
+            ac = AsyncSidecarClient(str(server.sock))
+            got = (await ac.query("SELECT emb FROM docs WHERE n = 1", vector_encoding="f16"))["rows"][0][0]
+            self.assertEqual(list(map(float, got)), [1.0, 0.5, -0.25, 1.0])
+            async with ac.streaming_cursor("SELECT at, emb FROM docs", vector_encoding="f32") as cur:
+                rows = [r async for r in cur]
+            self.assertEqual(rows[0][0], at)
+            await ac.close()
+
+        asyncio.run(asyncio.wait_for(run(), DEADLINE))
+
     def test_backup_runs_while_other_clients_keep_writing(self):
         backups = tempfile.TemporaryDirectory()
         self.addCleanup(backups.cleanup)

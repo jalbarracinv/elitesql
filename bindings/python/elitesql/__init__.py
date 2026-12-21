@@ -305,13 +305,42 @@ def _decode_value(v: Any) -> Any:
         if t == "blob":
             return bytes.fromhex(v["hex"])
         if t == "vector":
-            return list(v["v"])
+            if "v" in v:
+                return list(v["v"])
+            return _decode_binary_vector(v)
         if t == "json":
             # Large integers travel as exact text; Python ints are unbounded.
             return json.loads(v["text"]) if "text" in v else v["v"]
         if t == "float64":
             return float(v["repr"])
     return v
+
+
+def _decode_binary_vector(v: dict) -> Any:
+    """A vector sent as base64 (``vector_encoding="f32"``/``"f16"``): a float32
+    ``numpy.ndarray`` when numpy is installed, else ``list[float]``."""
+    import base64
+    raw, dtype = (v["f32"], "<f4") if "f32" in v else (v["f16"], "<f2")
+    data = base64.b64decode(raw)
+    try:
+        import numpy as np
+    except ImportError:
+        import struct
+        fmt = "f" if dtype == "<f4" else "e"
+        return list(struct.unpack(f"<{len(data) // struct.calcsize(fmt)}{fmt}", data))
+    return np.frombuffer(data, dtype=dtype).astype(np.float32)
+
+
+_VECTOR_ENCODINGS = (None, "list", "f32", "f16")
+
+
+def _vector_encoding(request: dict, encoding: Optional[str]) -> dict:
+    """Adds ``vector_encoding`` to a sidecar request (None leaves the default list)."""
+    if encoding not in _VECTOR_ENCODINGS:
+        raise ValueError('vector_encoding must be None, "list", "f32" or "f16"')
+    if encoding is not None:
+        request["vector_encoding"] = encoding
+    return request
 
 
 def _decode_result(result: Any) -> Any:
@@ -1480,19 +1509,25 @@ class SidecarClient:
         started (each closed only its own connection)."""
         return dict(self._call({"op": "health"}))
 
-    def query(self, sql: str, params: Any = None) -> Any:
+    def query(self, sql: str, params: Any = None, *, vector_encoding: Optional[str] = None) -> Any:
+        """Run one statement. ``vector_encoding="f16"`` (or ``"f32"``, exact)
+        sends vector cells as base64 binary instead of lists of numbers and
+        returns them as float32 ``numpy`` arrays: several times smaller and
+        faster when pulling many embeddings (``list`` without numpy)."""
         request: dict[str, Any] = {"op": "query", "sql": sql}
         if params is not None:
             request["params"] = _encode_params(params)
-        return _decode_result(self._call(request))
+        return _decode_result(self._call(_vector_encoding(request, vector_encoding)))
 
     def cursor(self) -> "Cursor":
         return Cursor(self)
 
     def streaming_cursor(self, sql: str, params: Any = None,
-                         batch_rows: int = 512) -> "SidecarQueryCursor":
-        """Open a bounded-memory SELECT cursor on this sidecar connection."""
-        return SidecarQueryCursor(self, sql, params, batch_rows)
+                         batch_rows: int = 512, *,
+                         vector_encoding: Optional[str] = None) -> "SidecarQueryCursor":
+        """Open a bounded-memory SELECT cursor on this sidecar connection.
+        Rows are decoded like ``query()``'s; see it for ``vector_encoding``."""
+        return SidecarQueryCursor(self, sql, params, batch_rows, vector_encoding)
 
     def transaction(self) -> "SidecarTransaction":
         """Begin a transaction pinned to this sidecar connection.
@@ -1528,7 +1563,8 @@ class SidecarClient:
                 raise
 
     def search_vector(self, table: str, column: str, vector: list[float], top_k: int = 10,
-                      ef_search: Optional[int] = None, filter: Optional[dict] = None) -> list[dict]:
+                      ef_search: Optional[int] = None, filter: Optional[dict] = None, *,
+                      vector_encoding: Optional[str] = None) -> list[dict]:
         request: dict[str, Any] = {
             "op": "search_vector", "table": table, "column": column,
             "vector": vector, "top_k": top_k,
@@ -1537,7 +1573,7 @@ class SidecarClient:
             request["ef_search"] = ef_search
         if filter is not None:
             request["filter"] = _encode_filter(filter)
-        hits = self._call(request)["hits"]
+        hits = self._call(_vector_encoding(request, vector_encoding))["hits"]
         for h in hits:
             h["record"] = _decode_record(h["record"])
         return hits
@@ -1572,8 +1608,9 @@ class SidecarClient:
                     filter: Optional[dict] = None,
                     columns: Optional[list[str]] = None,
                     match_all: bool = False,
-                    highlight: Any = None) -> list[dict]:
-        """See ``EliteSQL.search_text``."""
+                    highlight: Any = None, *,
+                    vector_encoding: Optional[str] = None) -> list[dict]:
+        """See ``EliteSQL.search_text``; ``vector_encoding`` as in ``query()``."""
         request: dict[str, Any] = {
             "op": "search_text", "table": table, "column": column,
             "query": query, "top_k": top_k,
@@ -1587,7 +1624,7 @@ class SidecarClient:
             request["filter"] = _encode_filter(filter)
         if columns is not None:
             request["columns"] = list(columns)
-        hits = self._call(request)["hits"]
+        hits = self._call(_vector_encoding(request, vector_encoding))["hits"]
         for h in hits:
             h["record"] = _decode_record(h["record"])
         return hits
@@ -1596,7 +1633,8 @@ class SidecarClient:
                       vector: Optional[tuple[str, list[float]]] = None, top_k: int = 10,
                       ef_search: Optional[int] = None,
                       filter: Optional[dict] = None,
-                      match_all: bool = False) -> list[dict]:
+                      match_all: bool = False, *,
+                      vector_encoding: Optional[str] = None) -> list[dict]:
         request: dict[str, Any] = {"op": "search_hybrid", "table": table, "top_k": top_k}
         if match_all:
             request["match_all"] = True
@@ -1608,7 +1646,7 @@ class SidecarClient:
             request["ef_search"] = ef_search
         if filter is not None:
             request["filter"] = _encode_filter(filter)
-        hits = self._call(request)["hits"]
+        hits = self._call(_vector_encoding(request, vector_encoding))["hits"]
         for h in hits:
             h["record"] = _decode_record(h["record"])
         return hits
@@ -1647,7 +1685,8 @@ class SidecarQueryCursor:
     acquired until ``close`` or exhaustion.
     """
 
-    def __init__(self, client: SidecarClient, sql: str, params: Any, batch_rows: int):
+    def __init__(self, client: SidecarClient, sql: str, params: Any, batch_rows: int,
+                 vector_encoding: Optional[str] = None):
         if batch_rows < 1 or batch_rows > 4096:
             raise ValueError("batch_rows must be between 1 and 4096")
         self._client = client
@@ -1659,6 +1698,7 @@ class SidecarQueryCursor:
         request: dict[str, Any] = {"op": "query_open", "sql": sql}
         if params is not None:
             request["params"] = _encode_params(params)
+        _vector_encoding(request, vector_encoding)
         client._lock.acquire()
         try:
             opened = client._call(request, _locked=False)
@@ -1675,7 +1715,8 @@ class SidecarQueryCursor:
                 {"op": "query_next", "max_rows": self._batch_rows},
                 _locked=False,
             )
-            self._rows.extend(_decode_result({"rows": result.get("rows", [])})["rows"])
+            # With the columns, as a query result: _decode_result leaves anything else as it came.
+            self._rows.extend(_decode_result({"columns": self.columns, "rows": result.get("rows", [])})["rows"])
             self._done = bool(result.get("done"))
             if self._done:
                 self._finish()

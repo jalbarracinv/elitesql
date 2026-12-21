@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Sidecar: vectors in binary. `query`, `query_open`/`query_next`,
+  `query_in_txn`, `txn_get`, `txn_insert`, `search_vector`, `search_text` and
+  `search_hybrid` take `"vector_encoding": "f32" | "f16"`, and vector cells
+  travel as `{"$t":"vector","f32":"<base64>"}` (exact) or `"f16"` (half the
+  size; a vector beyond float16's range goes as f32) instead of a list of
+  numbers. Pulling 9,150 embeddings of 256 dimensions through a streaming
+  cursor into one numpy matrix: 0.58 s as lists, 0.07 s as f32, 0.06 s as f16.
+  Python: `vector_encoding="f16"` on `SidecarClient.query`,
+  `streaming_cursor` and the searches (and their `AsyncSidecarClient`
+  versions) returns float32 `numpy` arrays (lists without numpy). The tagged
+  binary forms are also accepted as input. Without the field nothing changes.
+- Fixed: `SidecarClient.streaming_cursor` returned timestamps, dates,
+  vectors and other tagged values undecoded (`{"$t": "timestamp", ...}`)
+  instead of the Python values `query()` returns.
+
 ## 0.2.0-beta.5 (`0.2.0b5` on PyPI) — 2026-12-20
 
 Online backups through the sidecar.

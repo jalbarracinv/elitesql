@@ -11,6 +11,8 @@
 //!   -> {"op":"query","sql":"SELECT ...","params"?: [...] | {...}}
 //!   -> {"op":"query_open","sql":"SELECT ...","params"?: [...] | {...}}
 //!   -> {"op":"query_next","max_rows"?:512} | {"op":"query_close"}
+//!      (query, query_open, query_in_txn, txn_get and the searches take
+//!      "vector_encoding"?: "list" | "f32" | "f16": vectors as base64 binary)
 //!   -> {"op":"search_vector","table":...,"column":...,"vector":[...],...}
 //!   -> {"op":"checkpoint"} | {"op":"compact"} | {"op":"ping"}
 //!   -> {"op":"backup","name":"...","verify"?:true}   (needs --backup-dir)
@@ -43,6 +45,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use elitesql_core::jsonio::VectorEncoding;
 use elitesql_core::{jsonio, Db, Error, QueryCursor, QueryOutput, Record, Txn, Value};
 use serde_json::{json, Value as J};
 
@@ -118,6 +121,8 @@ fn shutdown_requested() -> bool {
 struct SidecarCursor<'db> {
     cursor: QueryCursor<'db>,
     pending: Option<Vec<Value>>,
+    /// Chosen at query_open; every query_next encodes (and sizes) rows with it.
+    encoding: VectorEncoding,
 }
 
 struct ResponseBuffer {
@@ -987,7 +992,7 @@ fn sidecar_cursor_next(
             .or_else(|| active.cursor.next());
         match next {
             Some(Ok(row)) => {
-                let encoded = rows_to_json(std::slice::from_ref(&row));
+                let encoded = rows_to_json(std::slice::from_ref(&row), active.encoding);
                 let row_bytes = serde_json::to_vec(&encoded[0])
                     .expect("JSON values serialize")
                     .len();
@@ -1010,9 +1015,13 @@ fn sidecar_cursor_next(
     }
 }
 
-fn rows_to_json(rows: &[Vec<Value>]) -> Vec<Vec<J>> {
+fn rows_to_json(rows: &[Vec<Value>], encoding: VectorEncoding) -> Vec<Vec<J>> {
     rows.iter()
-        .map(|row| row.iter().map(jsonio::value_to_json).collect())
+        .map(|row| {
+            row.iter()
+                .map(|v| jsonio::value_to_json_with(v, encoding))
+                .collect()
+        })
         .collect()
 }
 
@@ -1227,8 +1236,10 @@ fn handle_request<'db>(
             "an explicit transaction is active; use query_in_txn or commit/rollback".into(),
         )),
         "query" => match request.get("sql").and_then(|s| s.as_str()) {
-            Some(sql) => sidecar_query(db, sql, request.get("params"))
-                .map(|out| jsonio::output_to_json(&out)),
+            Some(sql) => VectorEncoding::from_request(&request).and_then(|encoding| {
+                sidecar_query(db, sql, request.get("params"))
+                    .map(|out| jsonio::output_to_json_with(&out, encoding))
+            }),
             None => Err(elitesql_core::Error::InvalidArgument(
                 "missing 'sql'".into(),
             )),
@@ -1241,11 +1252,13 @@ fn handle_request<'db>(
         )),
         "query_open" => (|| {
             let sql = required_string("sql")?;
+            let encoding = VectorEncoding::from_request(&request)?;
             let opened = open_query_cursor(db, sql, request.get("params"))?;
             let columns = opened.columns().to_vec();
             *cursor = Some(SidecarCursor {
                 cursor: opened,
                 pending: None,
+                encoding,
             });
             Ok(json!({"columns": columns}))
         })(),
@@ -1286,10 +1299,11 @@ fn handle_request<'db>(
                 requested,
                 MAX_RESPONSE_BYTES.saturating_sub(overhead),
             )?;
+            let encoding = active.encoding;
             if done {
                 cursor.take();
             }
-            Ok(json!({"rows": rows_to_json(&rows), "done": done}))
+            Ok(json!({"rows": rows_to_json(&rows, encoding), "done": done}))
         })(),
         "query_close" => {
             let existed = cursor.take().is_some();
@@ -1316,6 +1330,7 @@ fn handle_request<'db>(
         }
         "query_in_txn" => (|| {
             let sql = required_string("sql")?;
+            let encoding = VectorEncoding::from_request(&request)?;
             let transaction = txn
                 .as_mut()
                 .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?;
@@ -1330,7 +1345,7 @@ fn handle_request<'db>(
                     "buffered transaction query exceeds {MAX_BUFFERED_ROWS} rows; add LIMIT"
                 )));
             }
-            Ok(jsonio::output_to_json(&output))
+            Ok(jsonio::output_to_json_with(&output, encoding))
         })(),
         "txn_insert" => (|| {
             let table = required_string("table")?;
@@ -1344,14 +1359,16 @@ fn handle_request<'db>(
             let inserted = transaction
                 .get(table, &id)?
                 .expect("staged insert is visible in its transaction");
-            Ok(json!({"id": id, "record": jsonio::record_to_json(&inserted)}))
+            let encoding = VectorEncoding::from_request(&request)?;
+            Ok(json!({"id": id, "record": jsonio::record_to_json_with(&inserted, encoding)}))
         })(),
         "txn_get" => (|| {
             let transaction = txn
                 .as_mut()
                 .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?;
+            let encoding = VectorEncoding::from_request(&request)?;
             let record = transaction.get(required_string("table")?, required_string("id")?)?;
-            Ok(json!({"record": record.as_ref().map(jsonio::record_to_json)}))
+            Ok(json!({"record": record.as_ref().map(|r| jsonio::record_to_json_with(r, encoding))}))
         })(),
         "txn_update" => (|| {
             let patch = request
@@ -1535,6 +1552,96 @@ fn stats_json(db: &Db) -> J {
 mod tests {
     use super::*;
 
+    #[test]
+    fn vectors_travel_as_base64_when_asked_in_query_cursor_and_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::create(dir.path().join("vec.esql")).unwrap();
+        db.query("CREATE TABLE docs (n int, emb vector(4))")
+            .unwrap();
+        for n in 0..5 {
+            db.query_params(
+                "INSERT INTO docs (n, emb) VALUES (?, ?)",
+                &[
+                    Value::Int64(n),
+                    Value::Vector(vec![n as f32, 0.5, -0.25, 1.0]),
+                ],
+            )
+            .unwrap();
+        }
+        fn run<'a>(
+            db: &'a Db,
+            request: J,
+            txn: &mut Option<Txn>,
+            cursor: &mut Option<SidecarCursor<'a>>,
+        ) -> J {
+            let mut authenticated = true;
+            dispatch_with_txn(
+                db,
+                &request.to_string(),
+                &Auth::Trusted,
+                &mut authenticated,
+                txn,
+                cursor,
+                None,
+            )
+        }
+        let (mut txn, mut cursor) = (None, None);
+        let plain = run(
+            &db,
+            json!({"op": "query", "sql": "SELECT emb FROM docs WHERE n = 1"}),
+            &mut txn,
+            &mut cursor,
+        );
+        assert_eq!(
+            plain["result"]["rows"][0][0]["v"],
+            json!([1.0, 0.5, -0.25, 1.0])
+        );
+        let f16 = run(
+            &db,
+            json!({"op": "query", "sql": "SELECT emb FROM docs WHERE n = 1", "vector_encoding": "f16"}),
+            &mut txn,
+            &mut cursor,
+        );
+        let cell = &f16["result"]["rows"][0][0];
+        assert_eq!(cell["$t"], "vector");
+        assert_eq!(
+            jsonio::json_to_value(cell).unwrap(),
+            Value::Vector(vec![1.0, 0.5, -0.25, 1.0])
+        );
+
+        let opened = run(
+            &db,
+            json!({"op": "query_open", "sql": "SELECT n, emb FROM docs", "vector_encoding": "f32"}),
+            &mut txn,
+            &mut cursor,
+        );
+        assert_eq!(opened["ok"], true, "{opened}");
+        let batch = run(
+            &db,
+            json!({"op": "query_next", "max_rows": 10}),
+            &mut txn,
+            &mut cursor,
+        );
+        let rows = batch["result"]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 5);
+        assert!(
+            rows.iter().all(|row| row[1].get("f32").is_some()),
+            "{batch}"
+        );
+
+        let bad = run(
+            &db,
+            json!({"op": "query", "sql": "SELECT emb FROM docs", "vector_encoding": "f8"}),
+            &mut txn,
+            &mut cursor,
+        );
+        assert_eq!(bad["ok"], false);
+        assert!(
+            bad["error"].as_str().unwrap().contains("vector_encoding"),
+            "{bad}"
+        );
+    }
+
     fn backup_request(db: &Db, request: J, backup_dir: Option<&Path>) -> J {
         let mut authenticated = true;
         let (mut txn, mut cursor) = (None, None);
@@ -1657,13 +1764,14 @@ mod tests {
         let mut active = SidecarCursor {
             cursor: db.query_cursor("SELECT id,body FROM docs").unwrap(),
             pending: None,
+            encoding: VectorEncoding::List,
         };
         let mut ids = Vec::new();
         loop {
             let (rows, done) =
                 sidecar_cursor_next(&mut active, 512, MAX_RESPONSE_BYTES - 128).unwrap();
             assert_eq!(rows.len(), 1);
-            let envelope = json!({"ok":true,"result":{"rows":rows_to_json(&rows),"done":done}});
+            let envelope = json!({"ok":true,"result":{"rows":rows_to_json(&rows, VectorEncoding::List),"done":done}});
             assert!(serde_json::to_vec(&envelope).unwrap().len() <= MAX_RESPONSE_BYTES);
             ids.push(rows[0][0].clone());
             if done {
@@ -1691,6 +1799,7 @@ mod tests {
         let mut active = SidecarCursor {
             cursor: db.query_cursor("SELECT body FROM docs").unwrap(),
             pending: None,
+            encoding: VectorEncoding::List,
         };
         assert!(sidecar_cursor_next(&mut active, 1, 1024).is_err());
         assert!(active.pending.is_some());

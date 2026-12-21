@@ -31,6 +31,7 @@ from . import (
     _encode_param,
     _highlight_param,
     _encode_params,
+    _vector_encoding,
 )
 
 T = TypeVar("T")
@@ -470,16 +471,17 @@ class AsyncSidecarClient:
         """See ``SidecarClient.health()``."""
         return dict(await self._call({"op": "health"}))
 
-    async def query(self, sql: str, params: Any = None) -> Any:
+    async def query(self, sql: str, params: Any = None, *, vector_encoding: Optional[str] = None) -> Any:
+        """See ``SidecarClient.query()``."""
         req: dict[str, Any] = {"op": "query", "sql": sql}
         if params is not None:
             req["params"] = _encode_params(params)
-        return _decode_result(await self._call(req))
+        return _decode_result(await self._call(_vector_encoding(req, vector_encoding)))
 
     def streaming_cursor(
-        self, sql: str, params: Any = None, batch_rows: int = 512
+        self, sql: str, params: Any = None, batch_rows: int = 512, *, vector_encoding: Optional[str] = None
     ) -> "AsyncSidecarQueryCursor":
-        return AsyncSidecarQueryCursor(self, sql, params, batch_rows)
+        return AsyncSidecarQueryCursor(self, sql, params, batch_rows, vector_encoding)
 
     def transaction(self) -> "AsyncSidecarTransaction":
         return AsyncSidecarTransaction(self)
@@ -547,6 +549,8 @@ class AsyncSidecarClient:
         top_k: int = 10,
         filter: Optional[dict[str, Any]] = None,
         ef_search: Optional[int] = None,
+        *,
+        vector_encoding: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         req: dict[str, Any] = {
             "op": "search_vector",
@@ -559,7 +563,7 @@ class AsyncSidecarClient:
             req["filter"] = _encode_filter(filter)
         if ef_search is not None:
             req["ef_search"] = ef_search
-        hits = (await self._call(req))["hits"]
+        hits = (await self._call(_vector_encoding(req, vector_encoding)))["hits"]
         return [{**h, "record": _decode_record(h["record"])} for h in hits]
 
     async def search_text(
@@ -572,6 +576,8 @@ class AsyncSidecarClient:
         columns: Optional[list[str]] = None,
         match_all: bool = False,
         highlight: Any = None,
+        *,
+        vector_encoding: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         req: dict[str, Any] = {
             "op": "search_text",
@@ -589,7 +595,7 @@ class AsyncSidecarClient:
             req["filter"] = _encode_filter(filter)
         if columns is not None:
             req["columns"] = list(columns)
-        hits = (await self._call(req))["hits"]
+        hits = (await self._call(_vector_encoding(req, vector_encoding)))["hits"]
         return [{**h, "record": _decode_record(h["record"])} for h in hits]
 
     async def search_hybrid(
@@ -601,6 +607,8 @@ class AsyncSidecarClient:
         filter: Optional[dict[str, Any]] = None,
         ef_search: Optional[int] = None,
         match_all: bool = False,
+        *,
+        vector_encoding: Optional[str] = None,
     ) -> list[dict[str, Any]]:
         req: dict[str, Any] = {"op": "search_hybrid", "table": table, "top_k": top_k}
         # The sidecar expects {"text": {"column","query"}} and
@@ -615,7 +623,7 @@ class AsyncSidecarClient:
             req["filter"] = _encode_filter(filter)
         if ef_search is not None:
             req["ef_search"] = ef_search
-        hits = (await self._call(req))["hits"]
+        hits = (await self._call(_vector_encoding(req, vector_encoding)))["hits"]
         return [{**h, "record": _decode_record(h["record"])} for h in hits]
 
     async def checkpoint(self) -> None:
@@ -638,10 +646,12 @@ class AsyncSidecarQueryCursor:
         sql: str,
         params: Any,
         batch_rows: int,
+        vector_encoding: Optional[str] = None,
     ):
         self._client = client
         self._sql = sql
         self._params = params
+        self._vector_encoding = vector_encoding
         self._batch_rows = batch_rows
         self._buffer: list[list[Any]] = []
         self._index = 0
@@ -655,6 +665,7 @@ class AsyncSidecarQueryCursor:
             req: dict[str, Any] = {"op": "query_open", "sql": self._sql}
             if self._params is not None:
                 req["params"] = _encode_params(self._params)
+            _vector_encoding(req, self._vector_encoding)
             res = await self._client._call(req, _locked=False)
             self.columns = list(res.get("columns", []))
             self._open = True

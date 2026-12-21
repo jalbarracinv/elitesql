@@ -331,6 +331,15 @@ row. Vector, filter and text search also work over the sidecar with the same
 method names. Analyzers, query syntax, range filters and fragments are described
 in the manual's [full-text search](manual.md#full-text-search-bm25) section.
 
+Over the sidecar, `vector_encoding="f16"` (or `"f32"`, exact) sends vector
+cells as base64 binary instead of lists of numbers and returns them as float32
+`numpy` arrays, several times faster when pulling many embeddings:
+
+```python
+rows = client.streaming_cursor("SELECT id, emb FROM notes", vector_encoding="f16")
+X = np.stack([emb for _, emb in rows])          # 9,150 x 256 in 0.06 s instead of 0.58 s
+```
+
 An embedding can be a list of floats or `array('f')`. With the native
 extension, embedded searches also take any contiguous `float32` buffer
 (`numpy.ndarray`, `array('f')`, `memoryview`) through the buffer protocol,

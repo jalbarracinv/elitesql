@@ -58,7 +58,64 @@ fn json_has_unsafe_integer(j: &J) -> bool {
     }
 }
 
+/// How vector cells travel in JSON output. `List` (the default) is a list of
+/// numbers. The binary forms carry the little-endian components as base64 —
+/// `{"$t":"vector","f32":"…"}` exact, `{"$t":"vector","f16":"…"}` half the
+/// size — which is several times smaller and parses without a float per
+/// component: what a client pulling thousands of embeddings wants. A vector
+/// with a component beyond float16's range goes as `f32` even when `F16` is
+/// asked, so nothing is ever rounded to infinity.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum VectorEncoding {
+    #[default]
+    List,
+    F32,
+    F16,
+}
+
+impl VectorEncoding {
+    /// `"vector_encoding"` of a request: absent, `null` or `"list"`, `"f32"`, `"f16"`.
+    pub fn from_request(request: &J) -> Result<Self> {
+        match request.get("vector_encoding") {
+            None | Some(J::Null) => Ok(Self::List),
+            Some(J::String(s)) if s == "list" => Ok(Self::List),
+            Some(J::String(s)) if s == "f32" => Ok(Self::F32),
+            Some(J::String(s)) if s == "f16" => Ok(Self::F16),
+            Some(_) => Err(Error::InvalidArgument(
+                "vector_encoding must be \"list\", \"f32\" or \"f16\"".into(),
+            )),
+        }
+    }
+}
+
 pub fn value_to_json(v: &Value) -> J {
+    value_to_json_with(v, VectorEncoding::List)
+}
+
+/// `value_to_json`, with vector cells in the given encoding.
+pub fn value_to_json_with(v: &Value, encoding: VectorEncoding) -> J {
+    match v {
+        Value::Vector(x)
+            if encoding == VectorEncoding::F16 && x.iter().all(|c| c.abs() <= F16_MAX) =>
+        {
+            let mut bytes = Vec::with_capacity(x.len() * 2);
+            for c in x {
+                bytes.extend_from_slice(&f32_to_f16_bits(*c).to_le_bytes());
+            }
+            json!({"$t": "vector", "f16": base64_encode(&bytes)})
+        }
+        Value::Vector(x) if encoding != VectorEncoding::List => {
+            let mut bytes = Vec::with_capacity(x.len() * 4);
+            for c in x {
+                bytes.extend_from_slice(&c.to_le_bytes());
+            }
+            json!({"$t": "vector", "f32": base64_encode(&bytes)})
+        }
+        _ => scalar_to_json(v),
+    }
+}
+
+fn scalar_to_json(v: &Value) -> J {
     match v {
         Value::Null => J::Null,
         Value::Bool(b) => json!(b),
@@ -162,6 +219,28 @@ fn tagged_to_value(map: &Map<String, J>) -> Result<Value> {
             }
             _ => return Err(bad("missing v/text")),
         },
+        "vector" if map.contains_key("f32") || map.contains_key("f16") => {
+            let (text, width) = match (map.get("f32"), map.get("f16")) {
+                (Some(J::String(t)), None) => (t, 4),
+                (None, Some(J::String(t))) => (t, 2),
+                _ => return Err(bad("vector needs one of f32/f16 as a base64 string")),
+            };
+            let bytes = base64_decode(text).ok_or_else(|| bad("bad base64 in vector"))?;
+            if bytes.len() % width != 0 {
+                return Err(bad("vector bytes are not a whole number of components"));
+            }
+            let out: Vec<f32> = bytes
+                .chunks_exact(width)
+                .map(|c| match width {
+                    4 => f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                    _ => f16_bits_to_f32(u16::from_le_bytes([c[0], c[1]])),
+                })
+                .collect();
+            if out.iter().any(|c| !c.is_finite()) {
+                return Err(bad("component is outside finite float32"));
+            }
+            Value::Vector(out)
+        }
         "vector" => {
             let arr = map
                 .get("v")
@@ -250,9 +329,14 @@ pub fn json_to_value_for_type(j: &J, ty: ColumnType) -> Result<Value> {
 
 /// A full record (including "id") as a plain JSON object.
 pub fn record_to_json(record: &Record) -> J {
+    record_to_json_with(record, VectorEncoding::List)
+}
+
+/// `record_to_json`, with vector cells in the given encoding.
+pub fn record_to_json_with(record: &Record, encoding: VectorEncoding) -> J {
     let mut map = Map::new();
     for (k, v) in record {
-        map.insert(k.to_owned(), value_to_json(v));
+        map.insert(k.to_owned(), value_to_json_with(v, encoding));
     }
     J::Object(map)
 }
@@ -272,6 +356,11 @@ pub fn json_to_record(value: &J) -> Result<Record> {
 /// The result of `Db::query` as JSON — the shape used by the C ABI and the
 /// sidecar protocol.
 pub fn output_to_json(out: &QueryOutput) -> J {
+    output_to_json_with(out, VectorEncoding::List)
+}
+
+/// `output_to_json`, with vector cells in the given encoding.
+pub fn output_to_json_with(out: &QueryOutput, encoding: VectorEncoding) -> J {
     match out {
         QueryOutput::Rows { columns, rows } => {
             // These cells are already JSON values. Feeding a Vec<Vec<J>> to
@@ -280,7 +369,13 @@ pub fn output_to_json(out: &QueryOutput) -> J {
             let columns = J::Array(columns.iter().cloned().map(J::String).collect());
             let rows = J::Array(
                 rows.iter()
-                    .map(|row| J::Array(row.iter().map(value_to_json).collect()))
+                    .map(|row| {
+                        J::Array(
+                            row.iter()
+                                .map(|v| value_to_json_with(v, encoding))
+                                .collect(),
+                        )
+                    })
                     .collect(),
             );
             J::Object(Map::from_iter([
@@ -661,12 +756,12 @@ pub fn search_text_json(db: &crate::Db, params: &J) -> Result<J> {
         match_all: match_all_from_json(params)?,
         highlight: highlight_from_json(params)?,
     };
+    let encoding = VectorEncoding::from_request(params)?;
     let hits = db.search_text_with(table, column, query, top_k, &options)?;
     let hits_json: Vec<J> = hits
         .iter()
         .map(|h| {
-            let mut hit =
-                json!({"id": h.id, "score": h.score, "record": record_to_json(&h.record)});
+            let mut hit = json!({"id": h.id, "score": h.score, "record": record_to_json_with(&h.record, encoding)});
             if let Some(snippet) = &h.snippet {
                 hit["snippet"] = J::String(snippet.clone());
             }
@@ -728,10 +823,11 @@ pub fn search_hybrid_json(db: &crate::Db, params: &J) -> Result<J> {
         ranges,
         match_all: match_all_from_json(params)?,
     };
+    let encoding = VectorEncoding::from_request(params)?;
     let hits = db.search_hybrid(table, &query)?;
     let hits_json: Vec<J> = hits
         .iter()
-        .map(|h| json!({"id": h.id, "score": h.score, "record": record_to_json(&h.record)}))
+        .map(|h| json!({"id": h.id, "score": h.score, "record": record_to_json_with(&h.record, encoding)}))
         .collect();
     Ok(json!({ "hits": hits_json }))
 }
@@ -766,6 +862,7 @@ pub fn search_vector_json(db: &crate::Db, params: &J) -> Result<J> {
         filter,
         ranges,
     };
+    let encoding = VectorEncoding::from_request(params)?;
     let hits = db.search_vector(table, column, &vector, top_k, &opts)?;
     let hits_json: Vec<J> = hits
         .iter()
@@ -773,11 +870,137 @@ pub fn search_vector_json(db: &crate::Db, params: &J) -> Result<J> {
             json!({
                 "id": h.id,
                 "distance": h.distance,
-                "record": record_to_json(&h.record),
+                "record": record_to_json_with(&h.record, encoding),
             })
         })
         .collect();
     Ok(json!({ "hits": hits_json }))
+}
+
+/// Largest finite float16 (65504).
+const F16_MAX: f32 = 65504.0;
+
+/// IEEE 754 binary16 bits of `x`, rounded to nearest even. Finite inputs only
+/// reach it within ±F16_MAX; subnormals and signed zero are kept.
+fn f32_to_f16_bits(x: f32) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x200 } else { 0 };
+    }
+    let e = exp - 127 + 15;
+    if e >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        // Subnormal: shift the mantissa (with its implicit 1) into place.
+        let m = mant | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let half = 1u32 << (shift - 1);
+        let rest = m & ((1u32 << shift) - 1);
+        let mut out = (m >> shift) as u16;
+        if rest > half || (rest == half && out & 1 == 1) {
+            out += 1;
+        }
+        return sign | out;
+    }
+    let mut out = ((e as u32) << 10 | (mant >> 13)) as u16;
+    let rest = mant & 0x1fff;
+    if rest > 0x1000 || (rest == 0x1000 && out & 1 == 1) {
+        out += 1; // may carry into the exponent, which is the correct rounding
+    }
+    sign | out
+}
+
+fn f16_bits_to_f32(h: u16) -> f32 {
+    let sign = ((h & 0x8000) as u32) << 16;
+    let exp = ((h >> 10) & 0x1f) as u32;
+    let mant = (h & 0x03ff) as u32;
+    let bits = match (exp, mant) {
+        (0, 0) => sign,
+        (0, m) => {
+            // Subnormal: normalize.
+            let mut e = 127 - 15 + 1;
+            let mut m = m;
+            while m & 0x0400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | (e << 23) | ((m & 0x03ff) << 13)
+        }
+        (0x1f, 0) => sign | 0x7f80_0000,
+        (0x1f, m) => sign | 0x7f80_0000 | (m << 13),
+        (e, m) => sign | ((e + 127 - 15) << 23) | (m << 13),
+    };
+    f32::from_bits(bits)
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding (RFC 4648), which every client decodes natively.
+fn base64_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = u32::from(chunk[0]) << 16
+            | u32::from(*chunk.get(1).unwrap_or(&0)) << 8
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        out.push(B64[(n >> 18) as usize & 63] as char);
+        out.push(B64[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            B64[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            B64[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Option<Vec<u8>> {
+    let text = text.as_bytes();
+    if !text.len().is_multiple_of(4) {
+        return None;
+    }
+    let value = |c: u8| -> Option<u32> {
+        Some(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        } as u32)
+    };
+    let mut out = Vec::with_capacity(text.len() / 4 * 3);
+    for (i, quad) in text.chunks(4).enumerate() {
+        let last = i == text.len() / 4 - 1;
+        let pad = quad.iter().rev().take_while(|&&c| c == b'=').count();
+        if pad > 2 || (pad > 0 && !last) {
+            return None;
+        }
+        let mut n = 0u32;
+        for &c in &quad[..4 - pad] {
+            n = n << 6 | value(c)?;
+        }
+        n <<= 6 * pad as u32;
+        out.push((n >> 16) as u8);
+        if pad < 2 {
+            out.push((n >> 8) as u8);
+        }
+        if pad < 1 {
+            out.push(n as u8);
+        }
+    }
+    Some(out)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -800,4 +1023,113 @@ fn hex_decode(s: &str) -> Option<Vec<u8>> {
         out.push((hi * 16 + lo) as u8);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod vector_encoding_tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        for (raw, enc) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+            ("fooba", "Zm9vYmE="),
+            ("foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(base64_encode(raw.as_bytes()), enc);
+            assert_eq!(base64_decode(enc).unwrap(), raw.as_bytes());
+        }
+        assert_eq!(base64_decode("Zg="), None);
+        assert_eq!(base64_decode("Zg==Zg=="), None);
+        assert_eq!(base64_decode("Z!=="), None);
+    }
+
+    #[test]
+    fn f16_conversion_is_exact_where_representable_and_rounds_to_even() {
+        for (x, bits) in [
+            (0.0f32, 0x0000u16),
+            (-0.0, 0x8000),
+            (1.0, 0x3c00),
+            (-2.0, 0xc000),
+            (0.5, 0x3800),
+            (65504.0, 0x7bff),
+            (6.1035156e-5, 0x0400),
+            (5.9604645e-8, 0x0001),
+            (0.33325195, 0x3555),
+        ] {
+            assert_eq!(f32_to_f16_bits(x), bits, "{x}");
+            assert_eq!(f16_bits_to_f32(bits).to_bits(), x.to_bits(), "{bits:#x}");
+        }
+        // 1 + 2^-11 is exactly between 1 and the next float16: ties go to even (1.0).
+        assert_eq!(f32_to_f16_bits(1.0 + 1.0 / 2048.0), 0x3c00);
+        assert_eq!(f32_to_f16_bits(1.0 + 3.0 / 2048.0), 0x3c02);
+        assert_eq!(f32_to_f16_bits(1e-9), 0x0000);
+        // Every float16 survives the round trip through f32.
+        for h in 0u16..=0xffff {
+            let x = f16_bits_to_f32(h);
+            if x.is_finite() {
+                assert_eq!(f32_to_f16_bits(x), h, "{h:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn vectors_round_trip_in_every_encoding() {
+        let v = Value::Vector(vec![0.25, -1.5, 2.718_281_7, 1e-3, 0.0]);
+        for enc in [
+            VectorEncoding::List,
+            VectorEncoding::F32,
+            VectorEncoding::F16,
+        ] {
+            let j = value_to_json_with(&v, enc);
+            let back = json_to_value(&j).unwrap();
+            let (Value::Vector(a), Value::Vector(b)) = (&v, &back) else {
+                panic!()
+            };
+            let tol = if enc == VectorEncoding::F16 {
+                1e-3
+            } else {
+                0.0
+            };
+            assert!(
+                a.iter()
+                    .zip(b)
+                    .all(|(x, y)| (x - y).abs() <= tol * x.abs().max(1.0)),
+                "{enc:?}: {b:?}"
+            );
+        }
+        assert!(value_to_json_with(&v, VectorEncoding::F16)
+            .get("f16")
+            .is_some());
+        // Beyond float16's range the vector goes as exact f32 instead of turning into infinity.
+        let big = Value::Vector(vec![1e6, 1.0]);
+        let j = value_to_json_with(&big, VectorEncoding::F16);
+        assert!(j.get("f32").is_some());
+        assert_eq!(json_to_value(&j).unwrap(), big);
+        // Non-vector values are unaffected.
+        assert_eq!(
+            value_to_json_with(&Value::Int64(7), VectorEncoding::F16),
+            json!(7)
+        );
+    }
+
+    #[test]
+    fn encoding_is_read_from_the_request_and_bad_input_is_refused() {
+        assert_eq!(
+            VectorEncoding::from_request(&json!({})).unwrap(),
+            VectorEncoding::List
+        );
+        assert_eq!(
+            VectorEncoding::from_request(&json!({"vector_encoding": "f16"})).unwrap(),
+            VectorEncoding::F16
+        );
+        assert!(VectorEncoding::from_request(&json!({"vector_encoding": "bf16"})).is_err());
+        assert!(json_to_value(&json!({"$t": "vector", "f32": "AAA"})).is_err());
+        assert!(json_to_value(&json!({"$t": "vector", "f32": "AACAfw=="})).is_err()); // +inf
+        assert!(json_to_value(&json!({"$t": "vector", "f16": "AAA=", "f32": "AAAAAA=="})).is_err());
+    }
 }
