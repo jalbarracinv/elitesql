@@ -26,14 +26,18 @@ fn binary() -> &'static str {
     env!("CARGO_BIN_EXE_elitesql")
 }
 
-/// Starts the sidecar on a free port and waits until it accepts connections.
+/// Starts the sidecar on a port the server picks itself and waits until it
+/// listens.
+///
+/// Choosing a free port in the test and handing it to the server raced: the
+/// port was released before the server bound it, and under parallel tests the
+/// OS could hand it to another socket meanwhile. The server then failed with
+/// "address already in use" while the readiness probe connected to whatever
+/// held the port, and the test failed later with a refused or reset
+/// connection. Binding port 0 leaves no gap; the server reports the port it
+/// got on stderr once the socket is listening, so no probe connection is
+/// needed either.
 fn start(dir: &std::path::Path, token: &str, extra: &[&str]) -> Server {
-    // Ask the OS for a free port, then release it: a fixed port would make the
-    // suite fail when something else on the machine already holds it.
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
     let db = dir.join("serve.esql");
     let mut command = Command::new(binary());
     command
@@ -41,22 +45,50 @@ fn start(dir: &std::path::Path, token: &str, extra: &[&str]) -> Server {
         .arg("serve")
         .arg(&db)
         .arg("--tcp")
-        .arg(format!("127.0.0.1:{port}"))
+        .arg("127.0.0.1:0")
         .args(extra)
         .env("ELITESQL_TOKEN", token)
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    let child = command.spawn().expect("spawn elitesql serve");
-    let server = Server { child, port };
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn elitesql serve");
+    let stderr = child.stderr.take().unwrap();
+    // Built before waiting, so a failed startup still kills the process.
+    let mut server = Server { child, port: 0 };
 
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
-            return server;
+    // Read stderr on a thread: the wait below needs a deadline, and after
+    // startup the pipe must keep draining (the server logs refusals there)
+    // or a full pipe would block it.
+    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stderr).lines() {
+            let Ok(line) = line else { break };
+            let _ = tx.send(line);
         }
-        std::thread::sleep(Duration::from_millis(50));
+    });
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut seen = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match rx.recv_timeout(remaining) {
+            Ok(line) => {
+                if let Some(address) = line.strip_prefix("elitesql serve: listening on tcp://") {
+                    server.port = address
+                        .rsplit(':')
+                        .next()
+                        .and_then(|port| port.parse().ok())
+                        .unwrap_or_else(|| panic!("unexpected listening line: {line}"));
+                    return server;
+                }
+                seen.push(line);
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("sidecar did not start listening within 10 s; stderr: {seen:?}")
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("sidecar exited before listening; stderr: {seen:?}")
+            }
+        }
     }
-    panic!("sidecar did not start listening on {port}");
 }
 
 struct Client {
@@ -193,9 +225,7 @@ fn the_connection_cap_refuses_instead_of_queueing() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), "s3cr3t", &["--max-connections", "2"]);
 
-    // Hold the cap open with two live connections. `start`'s readiness probe
-    // was a connection too: until its thread notices the close it still holds
-    // a slot, so admission retries instead of expecting the first try to fit.
+    // Hold the cap open with two live connections.
     let mut held = Vec::new();
     for _ in 0..2 {
         held.push(admit(server.port, "s3cr3t"));
