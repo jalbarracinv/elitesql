@@ -637,8 +637,10 @@ fn maintenance_job_panic_keeps_the_worker_alive() {
         assert!(Instant::now() < deadline, "the job never ran");
         std::thread::sleep(Duration::from_millis(2));
     }
-    send(&db);
+    // Read the counter before sending: a fast worker can run the job between
+    // the send and the read, and the wait would then expect one hit too many.
     let hits = db.shared.faults.hits("maintenance_job");
+    send(&db);
     let deadline = Instant::now() + DEADLINE;
     while db.shared.faults.hits("maintenance_job") == hits {
         assert!(
