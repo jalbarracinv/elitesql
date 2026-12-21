@@ -193,15 +193,12 @@ fn the_connection_cap_refuses_instead_of_queueing() {
     let dir = tempfile::tempdir().unwrap();
     let server = start(dir.path(), "s3cr3t", &["--max-connections", "2"]);
 
-    // Hold the cap open with two live connections.
+    // Hold the cap open with two live connections. `start`'s readiness probe
+    // was a connection too: until its thread notices the close it still holds
+    // a slot, so admission retries instead of expecting the first try to fit.
     let mut held = Vec::new();
     for _ in 0..2 {
-        let mut c = Client::connect(server.port);
-        assert_eq!(
-            c.call(serde_json::json!({"op": "auth", "token": "s3cr3t"}))["ok"],
-            true
-        );
-        held.push(c);
+        held.push(admit(server.port, "s3cr3t"));
     }
 
     // The third is answered with a refusal rather than left hanging. Both held
@@ -219,14 +216,19 @@ fn the_connection_cap_refuses_instead_of_queueing() {
 
     // Freeing a slot lets a new client in again.
     drop(held.pop());
+    admit(server.port, "s3cr3t");
+}
+
+/// Connects and authenticates, retrying while the server is at its cap: until
+/// a closed connection's thread has released its slot, the server still
+/// refuses; if our auth line raced that refusal's close, the read reports a
+/// reset instead. Both mean "try again".
+fn admit(port: u16, token: &str) -> Client {
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {
-        let mut c = Client::connect(server.port);
-        // Until the dropped connection's thread has released its slot, the
-        // server still refuses; if our auth line raced its close, the read
-        // reports a reset instead of the refusal. Both mean "try again".
-        match c.try_call(serde_json::json!({"op": "auth", "token": "s3cr3t"})) {
-            Ok(response) if response["ok"] == true => break,
+        let mut c = Client::connect(port);
+        match c.try_call(serde_json::json!({"op": "auth", "token": token})) {
+            Ok(response) if response["ok"] == true => return c,
             Ok(response) => assert!(Instant::now() < deadline, "slot never freed: {response}"),
             Err(error) => assert!(Instant::now() < deadline, "slot never freed: {error}"),
         }
