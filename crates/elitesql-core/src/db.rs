@@ -142,6 +142,17 @@ pub struct DbOptions {
     /// thread-per-connection servers with far more clients than cores.
     /// 0 (the default) = unbounded.
     pub max_concurrent_statements: usize,
+    /// Refuse to insert or update rows (`Error::DiskFull`) while the file
+    /// system has less than this free, instead of running it down to a failed
+    /// WAL write, which fences the database. The free space is sampled a few
+    /// times per second. `None` (the default) reserves 64 MiB, or 5 % of the
+    /// file system when that is less; `Some(0)` reserves nothing.
+    pub min_free_bytes: Option<u64>,
+    /// Most disk that the temporary files of all running queries may take
+    /// together; a query that needs more fails with `MemoryLimit`. `None` (the
+    /// default) allows half of the disk that would be free without them, and
+    /// never less than 64 MiB; `Some(0)` sets no limit.
+    pub max_spill_bytes: Option<u64>,
 }
 
 /// Bounded working-memory policy for query execution.
@@ -393,6 +404,8 @@ impl Default for DbOptions {
             // Measured on the mini-SaaS workload: bounding readers cost 20 %
             // at 200 users and gained 15 % at 1 000, so it stays opt-in.
             max_concurrent_statements: 0,
+            min_free_bytes: None,
+            max_spill_bytes: None,
         }
     }
 }
@@ -3182,16 +3195,34 @@ impl StatementSlots {
         }
     }
 
-    fn acquire(&self) -> Option<StatementSlot<'_>> {
+    /// Waits for a slot no longer than the statement's own deadline: slow
+    /// statements holding every slot must not hang the ones behind them.
+    fn acquire(&self) -> Result<Option<StatementSlot<'_>>> {
         if self.limit == 0 {
-            return None;
+            return Ok(None);
         }
         let mut free = self.free.lock();
-        while *free == 0 {
-            self.available.wait(&mut free);
+        if *free == 0 {
+            let control = crate::QueryControl::current();
+            while *free == 0 {
+                let Some(control) = &control else {
+                    self.available.wait(&mut free);
+                    continue;
+                };
+                if let Err(error) = control.check() {
+                    // The wakeup this waiter may have taken belongs to the next.
+                    drop(free);
+                    self.available.notify_one();
+                    return Err(error);
+                }
+                // Cancellation does not signal this condition: poll for it.
+                let poll = Duration::from_millis(50);
+                let wait = control.remaining().unwrap_or(poll).min(poll);
+                self.available.wait_for(&mut free, wait);
+            }
         }
         *free -= 1;
-        Some(StatementSlot { slots: self })
+        Ok(Some(StatementSlot { slots: self }))
     }
 }
 
@@ -3901,6 +3932,12 @@ struct Shared {
     /// rescanning the full primary index after every checkpoint.
     compaction_refresh_needed: AtomicBool,
     query_spill_files: AtomicU64,
+    /// Bytes of query temporary files on disk now.
+    query_spill_live_bytes: AtomicU64,
+    /// Last free-space sample for `min_free_bytes`: when, and how much.
+    free_space_sample: DiskSample,
+    /// The same for the directory of query temporary files.
+    spill_space_sample: DiskSample,
     query_spilled_bytes: AtomicU64,
     query_peak_buffer_bytes: AtomicU64,
 }
@@ -5521,6 +5558,9 @@ impl Db {
             compaction_retained_any: AtomicBool::new(false),
             compaction_refresh_needed: AtomicBool::new(false),
             query_spill_files: AtomicU64::new(0),
+            query_spill_live_bytes: AtomicU64::new(0),
+            free_space_sample: DiskSample::default(),
+            spill_space_sample: DiskSample::default(),
             query_spilled_bytes: AtomicU64::new(0),
             query_peak_buffer_bytes: AtomicU64::new(0),
         }));
@@ -6270,6 +6310,9 @@ impl Db {
             compaction_retained_any: AtomicBool::new(false),
             compaction_refresh_needed: AtomicBool::new(false),
             query_spill_files: AtomicU64::new(0),
+            query_spill_live_bytes: AtomicU64::new(0),
+            free_space_sample: DiskSample::default(),
+            spill_space_sample: DiskSample::default(),
             query_spilled_bytes: AtomicU64::new(0),
             query_peak_buffer_bytes: AtomicU64::new(0),
         }));
@@ -7660,7 +7703,7 @@ impl Db {
         filter: Option<&Record>,
         columns: Option<&[String]>,
     ) -> Result<Vec<TextHit>> {
-        let _slot = self.statement_slot();
+        let _slot = self.statement_slot()?;
         let _memory = self.acquire_query_memory_bytes(self.query_admission_medium_bytes())?;
         let args = TextSearchArgs {
             filter,
@@ -7691,7 +7734,7 @@ impl Db {
         top_k: usize,
         options: &TextSearchOptions,
     ) -> Result<Vec<TextHit>> {
-        let _slot = self.statement_slot();
+        let _slot = self.statement_slot()?;
         let _memory = self.acquire_query_memory_bytes(self.query_admission_medium_bytes())?;
         let args = TextSearchArgs::from_options(options);
         self.search_text_inner(table, column, query, top_k, &args)
@@ -7930,7 +7973,7 @@ impl Db {
     /// Reciprocal Rank Fusion (RRF, k=60). At least one modality is
     /// required; both columns must be indexed.
     pub fn search_hybrid(&self, table: &str, query: &HybridQuery<'_>) -> Result<Vec<HybridHit>> {
-        let _slot = self.statement_slot();
+        let _slot = self.statement_slot()?;
         let _memory = self.acquire_query_memory_bytes(self.query_admission_medium_bytes())?;
         if query.text.is_none() && query.vector.is_none() {
             return Err(Error::InvalidArgument(
@@ -8004,7 +8047,7 @@ impl Db {
         top_k: usize,
         opts: &VectorSearchOptions,
     ) -> Result<Vec<VectorHit>> {
-        let _slot = self.statement_slot();
+        let _slot = self.statement_slot()?;
         let _memory = self.acquire_query_memory_bytes(self.query_admission_medium_bytes())?;
         self.search_vector_inner(table, column, query, top_k, opts)
     }
@@ -8190,8 +8233,13 @@ impl Db {
     /// bounded number of times on optimistic conflict. Multi-row INSERTs are
     /// a single atomic commit.
     /// Take one of the bounded execution slots (None when unbounded).
-    pub(crate) fn statement_slot(&self) -> Option<StatementSlot<'_>> {
+    pub(crate) fn statement_slot(&self) -> Result<Option<StatementSlot<'_>>> {
         self.shared.statement_slots.acquire()
+    }
+
+    /// The memory envelope, without cloning every option.
+    pub(crate) fn shared_total_memory_bytes(&self) -> usize {
+        self.shared.opts.memory.total_memory_bytes
     }
 
     pub fn query(&self, sql: &str) -> Result<crate::sql::QueryOutput> {
@@ -10435,6 +10483,43 @@ impl Db {
             .fetch_add(bytes, AtomicOrdering::Relaxed);
     }
 
+    /// Account temporary bytes just written; `release_query_spill` gives them
+    /// back, also when this refuses them.
+    pub(crate) fn charge_query_spill(&self, bytes: u64) -> Result<()> {
+        let live = self
+            .shared
+            .query_spill_live_bytes
+            .fetch_add(bytes, AtomicOrdering::Relaxed)
+            .saturating_add(bytes);
+        let exceeded = match self.shared.opts.max_spill_bytes {
+            Some(limit) => limit > 0 && live > limit,
+            // Small spills never look at the disk.
+            None if live <= AUTOMATIC_DISK_MARGIN => false,
+            None => {
+                let directory = &self.shared.opts.memory.spill_directory;
+                let space = self.shared.spill_space_sample.get(|| match directory {
+                    Some(directory) => disk_space(directory),
+                    None => disk_space(&std::env::temp_dir()),
+                });
+                space.is_some_and(|space| live > space.free)
+            }
+        };
+        if exceeded {
+            return Err(Error::MemoryLimit(format!(
+                "running queries need {live} bytes of temporary files, more than allowed \
+                 (max_spill_bytes; by default, half of the free disk); add an index, a LIMIT or a \
+                 more selective WHERE"
+            )));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release_query_spill(&self, bytes: u64) {
+        self.shared
+            .query_spill_live_bytes
+            .fetch_sub(bytes, AtomicOrdering::Relaxed);
+    }
+
     /// Wait until a queued/running automatic compaction finishes. Primarily
     /// useful for graceful shutdown, tests, and maintenance observability.
     pub fn wait_for_automatic_compaction(&self) -> Result<()> {
@@ -11892,13 +11977,13 @@ impl Txn {
         const MAX_CASCADE_DEPTH: usize = 64;
         const MAX_CASCADE_ROWS: usize = 100_000;
 
-        let mut queue = VecDeque::new();
+        let mut queue = Vec::new();
         let mut visited = HashSet::new();
         for (table, staged) in &self.staged {
             for (id, operation) in staged.operations.iter() {
                 if operation.operation.is_none() {
                     if let Some(record) = &operation.deleted_record {
-                        queue.push_back((table.clone(), id.clone(), record.clone(), 0usize));
+                        queue.push((table.clone(), record.clone()));
                         visited.insert((table.clone(), id.clone()));
                     }
                 }
@@ -11910,29 +11995,35 @@ impl Txn {
         }
         let catalog = self.shared.state.read().unwrap().catalog.clone();
 
-        while let Some((parent_table, _parent_id, parent_record, depth)) = queue.pop_front() {
+        // One level at a time: every parent of a level is matched in the same
+        // pass over a child table. A pass per parent made deleting many
+        // parents quadratic.
+        let mut level = queue;
+        let mut depth = 0usize;
+        while !level.is_empty() {
             if depth >= MAX_CASCADE_DEPTH {
                 return Err(Error::SchemaViolation(format!(
                     "ON DELETE CASCADE exceeded maximum depth {MAX_CASCADE_DEPTH}"
                 )));
             }
+            let mut next_level = Vec::new();
             for child_schema in &catalog.tables {
-                for foreign_key in child_schema.foreign_keys.iter().filter(|foreign_key| {
-                    foreign_key.referenced_table == parent_table
-                        && foreign_key.on_delete == ReferentialAction::Cascade
-                }) {
-                    let Some(parent_value) = parent_record.get(&foreign_key.referenced_column)
-                    else {
-                        continue;
-                    };
-                    if parent_value.is_null() {
+                for foreign_key in child_schema
+                    .foreign_keys
+                    .iter()
+                    .filter(|foreign_key| foreign_key.on_delete == ReferentialAction::Cascade)
+                {
+                    let parents: Vec<&Value> = level
+                        .iter()
+                        .filter(|(table, _)| *table == foreign_key.referenced_table)
+                        .filter_map(|(_, record)| record.get(&foreign_key.referenced_column))
+                        .filter(|value| !value.is_null())
+                        .collect();
+                    if parents.is_empty() {
                         continue;
                     }
-                    let matches: Vec<_> = self
-                        .scan_unobserved(&child_schema.name)?
-                        .into_iter()
-                        .filter(|(_, record)| record.get(&foreign_key.column) == Some(parent_value))
-                        .collect();
+                    let matches =
+                        self.cascade_children(&child_schema.name, &foreign_key.column, &parents)?;
                     for (child_id, child_record) in matches {
                         let key = (child_schema.name.clone(), child_id.clone());
                         if !visited.insert(key) {
@@ -11952,17 +12043,56 @@ impl Txn {
                             .and_then(|(_, staged)| staged.operations.get_mut(&child_id))
                             .expect("cascade delete was just staged");
                         operation.deleted_record = Some(child_record.clone());
-                        queue.push_back((
-                            child_schema.name.clone(),
-                            child_id,
-                            child_record,
-                            depth + 1,
-                        ));
+                        next_level.push((child_schema.name.clone(), child_record));
                     }
                 }
             }
+            level = next_level;
+            depth += 1;
         }
         Ok(())
+    }
+
+    /// The rows of `table` whose `column` equals any of `parents`: through the
+    /// index on that column when there is one and few parents, otherwise in a
+    /// single pass over the table.
+    fn cascade_children(
+        &self,
+        table: &str,
+        column: &str,
+        parents: &[&Value],
+    ) -> Result<Vec<(String, Record)>> {
+        const MAX_INDEX_LOOKUPS: usize = 1_024;
+        if parents.len() <= MAX_INDEX_LOOKUPS {
+            let mut found = Vec::new();
+            let mut indexed = true;
+            for parent in parents {
+                match self.find_eq_unobserved(table, column, parent)? {
+                    Some(rows) => found.extend(rows),
+                    None => {
+                        indexed = false;
+                        break;
+                    }
+                }
+            }
+            if indexed {
+                return Ok(found);
+            }
+        }
+        let mut wanted: HashMap<Vec<u8>, Vec<&Value>> = HashMap::new();
+        for parent in parents {
+            wanted.entry(index_key(parent)).or_default().push(parent);
+        }
+        let mut rows = self.scan_unobserved(table)?;
+        rows.retain(|(_, record)| {
+            record.get(column).is_some_and(|value| {
+                !value.is_null()
+                    && wanted
+                        .get(&index_key(value))
+                        .is_some_and(|same_key| same_key.contains(&value))
+            })
+        });
+        Ok(rows)
     }
 }
 
@@ -12389,7 +12519,7 @@ impl Drop for RemoveOnDrop {
 }
 
 /// Free bytes on the file system holding `path`, when the platform says.
-fn available_bytes(path: &Path) -> Option<u64> {
+fn disk_space(path: &Path) -> Option<DiskSpace> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -12401,13 +12531,88 @@ fn available_bytes(path: &Path) -> Option<u64> {
             return None;
         }
         #[allow(clippy::unnecessary_cast)]
-        Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
+        let (free, total) = (
+            (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64),
+            (stat.f_blocks as u64).saturating_mul(stat.f_frsize as u64),
+        );
+        // Some virtual file systems report no sizes at all.
+        (total > 0).then_some(DiskSpace { free, total })
     }
     #[cfg(not(unix))]
     {
         let _ = path;
         None
     }
+}
+
+fn available_bytes(path: &Path) -> Option<u64> {
+    disk_space(path).map(|space| space.free)
+}
+
+/// What the automatic disk limits hold back, or let through, at most.
+const AUTOMATIC_DISK_MARGIN: u64 = 64 * 1024 * 1024;
+
+/// The reserve when none was configured. On a small volume 64 MiB could be
+/// most of it, and a database that has always lived there must keep working.
+fn automatic_reserve(total: u64) -> u64 {
+    AUTOMATIC_DISK_MARGIN.min(total / 20)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DiskSpace {
+    free: u64,
+    total: u64,
+}
+
+/// The last look at a file system, reused for a moment: commits and spilled
+/// rows ask far more often than the answer changes.
+#[derive(Default)]
+struct DiskSample(Mutex<Option<(Instant, Option<DiskSpace>)>>);
+
+impl DiskSample {
+    fn get(&self, measure: impl FnOnce() -> Option<DiskSpace>) -> Option<DiskSpace> {
+        const INTERVAL: Duration = Duration::from_millis(100);
+        let mut last = self.0.lock_unpoisoned();
+        match *last {
+            Some((at, space)) if at.elapsed() < INTERVAL => space,
+            _ => {
+                let space = measure();
+                *last = Some((Instant::now(), space));
+                space
+            }
+        }
+    }
+}
+
+/// Refuses a commit that adds data when the disk is inside the reserve of
+/// `min_free_bytes`. Deletes pass: they are how space is recovered.
+fn ensure_free_space(shared: &Shared, staged_tables: &[(String, StagedTable)]) -> Result<()> {
+    if shared.opts.min_free_bytes == Some(0)
+        || !staged_tables.iter().any(|(_, table)| {
+            table
+                .operations
+                .iter()
+                .any(|(_, operation)| operation.operation.is_some())
+        })
+    {
+        return Ok(());
+    }
+    // Not being able to tell is no reason to stop writing.
+    let Some(space) = shared.free_space_sample.get(|| disk_space(&shared.dir)) else {
+        return Ok(());
+    };
+    let reserve = shared
+        .opts
+        .min_free_bytes
+        .unwrap_or_else(|| automatic_reserve(space.total));
+    let free = space.free;
+    if free < reserve {
+        return Err(Error::DiskFull(format!(
+            "{free} bytes free, below the reserve of {reserve} (min_free_bytes); the write was \
+             not applied. Delete rows and compact, or free space"
+        )));
+    }
+    Ok(())
 }
 
 /// A rewrite copies every live record version into a new segment and builds

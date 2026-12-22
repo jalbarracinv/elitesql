@@ -39,6 +39,11 @@ void elitesql_free_string(char *s);
 
 /* Open (creating if missing). options_json: NULL or
  * {"durability": "safe"|"balanced"|"fast", "read_only"?:bool,
+ *  "statement_timeout_ms"?: n (longest a query or search may run; status 18),
+ *  "min_free_bytes"?: n (free disk below which adding data gets status 19;
+ *    default 64 MiB or 5 % of a small disk, 0 = none),
+ *  "max_spill_bytes"?: n (temporary files of all running queries;
+ *    default half of the free disk, 0 = no limit),
  *  "memory"?: {"total_memory_bytes", "query_pool_bytes",
  *    "query_working_bytes", "query_admission_timeout_ms", "index_delta_pool_bytes",
  *    "maintenance_pool_bytes", "reserved_memory_bytes", "scan_batch_rows",

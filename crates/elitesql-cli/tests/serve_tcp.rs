@@ -219,6 +219,113 @@ fn a_wrong_token_leaves_the_connection_closed_for_business() {
     );
 }
 
+/// Unlimited attempts on one connection let a peer try tens of thousands of
+/// tokens per second: the third failure ends the connection.
+#[test]
+fn repeated_wrong_tokens_close_the_connection_and_are_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), "s3cr3t", &[]);
+    let mut client = Client::connect(server.port);
+    for attempt in 0..3 {
+        let denied = client.call(serde_json::json!({"op": "auth", "token": "guess"}));
+        assert_eq!(denied["code"], 20, "attempt {attempt}: {denied}");
+    }
+    // Even the right token gets no answer now. Sending it is what tells this
+    // limit apart from the authentication deadline, which also closes.
+    let _ = writeln!(
+        client.writer,
+        "{}",
+        serde_json::json!({"op": "auth", "token": "s3cr3t"})
+    );
+    assert_closed(&mut client);
+
+    // Only that connection is affected, and the operator can see it happened.
+    let mut good = admit(server.port, "s3cr3t");
+    let stats = good.call(serde_json::json!({"op": "stats"}));
+    assert_eq!(stats["result"]["auth_failures"], 3, "{stats}");
+}
+
+/// The three token files end to end, and the way around them: guessing a
+/// stronger token from a connection that already has a weaker one.
+#[test]
+fn token_files_give_each_client_its_own_role() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = |name: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, format!("{name}-secret\n")).unwrap();
+        path.to_str().unwrap().to_owned()
+    };
+    let (write, read) = (file("writer"), file("reader"));
+    let server = start(
+        dir.path(),
+        "admin-secret",
+        &["--write-token-file", &write, "--read-token-file", &read],
+    );
+    let sql = |sql: &str| serde_json::json!({"op": "query", "sql": sql});
+
+    let mut admin = admit(server.port, "admin-secret");
+    assert_eq!(admin.call(sql("CREATE TABLE t (n int)"))["ok"], true);
+
+    let mut writer = admit(server.port, "writer-secret");
+    assert_eq!(writer.call(sql("DROP TABLE t"))["code"], 23);
+    // A refusal inside a transaction does not lose what it staged.
+    assert_eq!(writer.call(serde_json::json!({"op": "begin"}))["ok"], true);
+    let insert = serde_json::json!({"op": "query_in_txn", "sql": "INSERT INTO t (n) VALUES (1)"});
+    assert_eq!(writer.call(insert)["ok"], true);
+    assert_eq!(
+        writer.call(serde_json::json!({"op": "compact"}))["code"],
+        23
+    );
+    assert_eq!(writer.call(serde_json::json!({"op": "commit"}))["ok"], true);
+
+    let mut reader = admit(server.port, "reader-secret");
+    assert_eq!(reader.call(sql("DELETE FROM t"))["code"], 23);
+    let rows = reader.call(sql("SELECT n FROM t"));
+    assert_eq!(rows["result"]["rows"], serde_json::json!([[1]]), "{rows}");
+
+    for _ in 0..3 {
+        let denied = reader.call(serde_json::json!({"op": "auth", "token": "guess"}));
+        assert_eq!(denied["code"], 20, "{denied}");
+    }
+    let _ = writeln!(reader.writer, "{}", serde_json::json!({"op": "ping"}));
+    assert_closed(&mut reader);
+}
+
+/// Before authenticating, a peer may only make the server buffer a small line.
+#[test]
+fn an_unauthenticated_line_is_limited_to_a_few_kib() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), "s3cr3t", &[]);
+    let mut client = Client::connect(server.port);
+    // No newline: the server must refuse on size, not wait for the line.
+    client.writer.write_all(&[b'x'; 4097]).unwrap();
+    let refused = client.read();
+    assert_eq!(refused["code"], 8, "{refused}");
+    assert_closed(&mut client);
+
+    // The full request limit applies once authenticated.
+    let mut good = admit(server.port, "s3cr3t");
+    let pong = good.call(serde_json::json!({"op": "ping", "pad": "x".repeat(1024 * 1024)}));
+    assert_eq!(pong["result"], "pong", "{pong}");
+}
+
+/// A configured token longer than the usual limit must still be usable.
+#[test]
+fn a_very_long_token_still_authenticates() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = "t".repeat(10_000);
+    let server = start(dir.path(), &token, &[]);
+    admit(server.port, &token);
+}
+
+fn assert_closed(client: &mut Client) {
+    let mut rest = String::new();
+    match client.reader.read_line(&mut rest) {
+        Ok(read) => assert_eq!(read, 0, "still open: {rest}"),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset, "{error}"),
+    }
+}
+
 /// The cap exists so a reachable port cannot exhaust the process's threads.
 #[test]
 fn the_connection_cap_refuses_instead_of_queueing() {
@@ -247,6 +354,29 @@ fn the_connection_cap_refuses_instead_of_queueing() {
     // Freeing a slot lets a new client in again.
     drop(held.pop());
     admit(server.port, "s3cr3t");
+}
+
+/// Anyone who can reach the port can open connections, with no token: they
+/// must not take the places of the clients, nor stall the accept loop.
+#[test]
+fn unauthenticated_connections_do_not_take_the_clients_places() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = start(dir.path(), "s3cr3t", &["--max-connections", "4"]);
+    let mut working = admit(server.port, "s3cr3t");
+
+    // More than every place there is. Each is answered or left waiting.
+    let idle: Vec<_> = (0..40)
+        .map(|_| TcpStream::connect(("127.0.0.1", server.port)).unwrap())
+        .collect();
+    assert_eq!(
+        working.call(serde_json::json!({"op": "ping"}))["result"],
+        "pong"
+    );
+    drop(idle);
+    // All four places are still for clients: three more fit beside `working`.
+    let _clients: Vec<_> = (0..3).map(|_| admit(server.port, "s3cr3t")).collect();
+    let refused = Client::connect(server.port).read();
+    assert_eq!(refused["code"], 22, "{refused}");
 }
 
 /// Connects and authenticates, retrying while the server is at its cap: until

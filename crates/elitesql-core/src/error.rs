@@ -56,6 +56,10 @@ pub enum Error {
     CommitUnknown(String),
     /// Cooperative query cancellation or execution deadline expiration.
     QueryInterrupted(String),
+    /// Free space is below `DbOptions::min_free_bytes`: the write was refused
+    /// before it started and nothing was published. Reads, deletes and
+    /// compaction keep working, so space can be recovered.
+    DiskFull(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -82,6 +86,7 @@ impl Error {
             Error::MemoryLimit(_) => 16,
             Error::CommitUnknown(_) => 17,
             Error::QueryInterrupted(_) => 18,
+            Error::DiskFull(_) => 19,
         }
     }
 }
@@ -119,6 +124,7 @@ impl fmt::Display for Error {
             Error::MemoryLimit(msg) => write!(f, "memory limit exceeded: {msg}"),
             Error::CommitUnknown(msg) => write!(f, "commit outcome unknown: {msg}"),
             Error::QueryInterrupted(msg) => write!(f, "query interrupted: {msg}"),
+            Error::DiskFull(msg) => write!(f, "disk almost full: {msg}"),
         }
     }
 }

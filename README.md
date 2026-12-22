@@ -4,7 +4,7 @@
 
 # EliteSQL
 
-> **Beta release `0.2.0-beta.6` (`0.2.0b6` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: vectors travel as binary over the sidecar (`vector_encoding="f16"` or `"f32"`, returned as `numpy` arrays), several times faster when pulling many embeddings. Minor API refinements may still occur before 1.0.
+> **Beta release `0.2.0-beta.7` (`0.2.0b7` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: token roles (`read`, `write`, `admin`) and resource limits that protect a server from hostile or runaway clients, and a fix for joins that could take all the memory of the machine. Minor API refinements may still occur before 1.0.
 
 > **A tiny operational database for AI-native apps.**
 > Records, SQL, concurrent durable transactions, BM25, and native HNSW in one `pip install`.
@@ -75,6 +75,7 @@ db = EliteSQL("app.esql")
 | Beta 0.2.0-beta.4 | Online backup from Python and the C ABI (`db.backup`), no leftover lock files after backup/repair | Complete |
 | Beta 0.2.0-beta.5 | Online backup through the sidecar (`--backup-dir`, `backup` op, `SidecarClient.backup`) | Complete |
 | Beta 0.2.0-beta.6 | Binary vectors over the sidecar (`vector_encoding`), decoded rows from `SidecarClient.streaming_cursor` | Complete |
+| Beta 0.2.0-beta.7 | Token roles, bounded joins, disk reserve, statement timeouts, sidecar hardening, linear cascades | Complete |
 
 Verification covers Rust and doc tests (MVCC, recovery, sorted bulk loading, bounded-memory execution,
 compaction, salvage, backup/restore, randomized model, SQL and parameter suites,
@@ -540,6 +541,24 @@ const db = await SidecarClient.connect({ host: '127.0.0.1', port: 7070, token })
 
 A Unix socket is authenticated by the filesystem; a TCP port is not, so it **requires a token**. The server refuses to start without one, and refuses every request — including `ping` — until a connection sends `{"op":"auth","token":"..."}`. Authentication is per connection, comparison is constant-time, and the token is read from `--token-file` or `ELITESQL_TOKEN`, never a flag, because `ps` would expose it to every user on the host.
 
+Give each client only the access it needs. Besides the full-access token, the
+server takes one for reading and writing rows and one for reading:
+
+```bash
+elitesql serve app.esql --tcp 127.0.0.1:7070 --token-file admin.token \
+  --write-token-file app.token --read-token-file reports.token
+```
+
+| Role | Allows |
+|---|---|
+| `read` | `SELECT`, `EXPLAIN`, searches, `health`, `stats` |
+| `write` | also `INSERT`, `UPDATE` and `DELETE` |
+| `admin` | also `CREATE`, `ALTER`, `DROP`, indexes, `checkpoint`, `compact` and `backup` |
+
+Clients pass the token as usual. A request beyond its role gets code 23 and
+runs nothing. Any one of the three tokens is enough to start. Roles cover the
+whole database, not single tables, and a Unix socket always has full access.
+
 Two limits to plan around, neither of which the Unix socket had:
 
 - **No encryption.** Traffic and the token itself travel in cleartext. Bind loopback and cross machines through an SSH tunnel (`ssh -N -L 7070:127.0.0.1:7070 user@db-host`), a VPN, or a private network. The server warns on startup when the bind address is not loopback.
@@ -553,6 +572,9 @@ For supervision:
 - `--exit-on-fence` makes the server exit non-zero as soon as that happens, so a supervisor restarts it and the reopen re-validates the WAL. Use it in production.
 - A panic while serving a request closes only that connection and counts in `handler_panics` (`health`, `stats`). If it interrupted the engine mid-operation the engine fences writes, and `--exit-on-fence` then restarts the server as above.
 - `--idle-timeout <seconds>` closes connections that sit idle with no transaction or cursor; TCP connections also use keepalive.
+- `--max-statement-timeout <seconds>` caps how long a statement, cursor or search may run, whatever `timeout_ms` the client sends.
+- `--min-free-mib <n>` refuses inserts and updates (code 19) while the disk has less than that free, so a full disk never fences the database; reads, deletes and `compact` keep working. `--max-spill-mib <n>` caps the temporary files of all running queries, and `--max-backups <n>` the entries of `--backup-dir`. Without any option the server keeps 64 MiB free (5% of a small disk) and lets temporary files take up to half of the free disk; 0 disables either.
+- One `compact` or `backup` runs at a time; another gets code 22 meanwhile.
 - `--txn-timeout <seconds>` (default 30) rolls back a transaction or cursor that waits that long for its next request. The connection stays open and the next request of that transaction is answered with code 21 (retry-safe).
 
 Clients reconnect on the next call after a lost connection (a timeout, a server restart), except in the middle of a transaction or streaming cursor, whose outcome on the server is unknown: those calls fail with code 1 (`IO`).

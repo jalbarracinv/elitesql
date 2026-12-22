@@ -93,7 +93,7 @@ pub use error::{Error, Result};
 pub use memory::GlobalMemoryStats;
 pub use repair::{salvage, SalvageReport};
 pub use schema::{Column, ForeignKeyDef, IndexDef, ReferentialAction, TableSchema};
-pub use sql::{QueryCursor, QueryOutput};
+pub use sql::{statement_kind, QueryCursor, QueryOutput, StatementKind};
 pub use text::{TextHit, TextIndexDef, TextIndexOptions};
 pub use text_query::HighlightOptions;
 pub use value::{ColumnType, Value};

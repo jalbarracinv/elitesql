@@ -252,8 +252,10 @@ EliteSQLError.READ_ONLY = 13;
 EliteSQLError.MEMORY_LIMIT = 16;
 EliteSQLError.COMMIT_UNKNOWN = 17;    // the write IS published; crash durability unknown
 EliteSQLError.QUERY_INTERRUPTED = 18;
+EliteSQLError.DISK_FULL = 19;         // below the free-space reserve; the write was not applied
 EliteSQLError.AUTH = 20;
 EliteSQLError.TRANSACTION_EXPIRED = 21; // rolled back at the sidecar deadline; retry as a whole
+EliteSQLError.PERMISSION_DENIED = 23; // the token's role does not allow it; nothing was executed
 /** Nothing of the failed unit of work can have been published. */
 Object.defineProperty(EliteSQLError.prototype, 'retrySafe', {
   get() { return this.code === EliteSQLError.CONFLICT_RETRY || this.code === EliteSQLError.TRANSACTION_EXPIRED; },

@@ -114,6 +114,47 @@ fn restrict_and_cascade_are_atomic_and_persist_across_reopen() {
     assert_eq!(db.scan("restricted").unwrap().len(), 1);
 }
 
+/// Many parents in one statement, two levels deep, and rows that must
+/// survive. Few parents are looked up through the index, many in one pass.
+#[test]
+fn a_bulk_delete_cascades_to_exactly_the_right_rows() {
+    for deleted in [3, 1_500] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::create(dir.path().join("bulk-cascade.esql")).unwrap();
+        db.query("CREATE TABLE a (code int, n int)").unwrap();
+        db.query("CREATE UNIQUE INDEX ON a (code)").unwrap();
+        db.query("CREATE TABLE b (code int, a int REFERENCES a(code) ON DELETE CASCADE)")
+            .unwrap();
+        db.query("CREATE UNIQUE INDEX ON b (code)").unwrap();
+        db.query("CREATE TABLE c (n int, b int REFERENCES b(code) ON DELETE CASCADE)")
+            .unwrap();
+        let insert = |table: &str, columns: &str| {
+            let values: Vec<String> = (0..2_000).map(|n| format!("({n}, {n})")).collect();
+            db.query(&format!(
+                "INSERT INTO {table} ({columns}) VALUES {}",
+                values.join(",")
+            ))
+            .unwrap();
+        };
+        insert("a", "code, n");
+        insert("b", "code, a");
+        insert("c", "n, b");
+        db.query("INSERT INTO b (code, a) VALUES (9000, NULL)")
+            .unwrap();
+        db.query(&format!("DELETE FROM a WHERE n < {deleted}"))
+            .unwrap();
+        let left = 2_000 - deleted as usize;
+        let context = format!("deleted: {deleted}");
+        assert_eq!(db.scan("a").unwrap().len(), left, "{context}");
+        assert_eq!(db.scan("b").unwrap().len(), left + 1, "{context}");
+        let children = db.scan("c").unwrap();
+        assert_eq!(children.len(), left, "{context}");
+        assert!(children
+            .iter()
+            .all(|(_, row)| matches!(row["b"], Value::Int64(n) if n >= deleted)));
+    }
+}
+
 #[test]
 fn concurrent_child_insert_cannot_race_past_parent_delete() {
     let dir = tempfile::tempdir().unwrap();

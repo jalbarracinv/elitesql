@@ -28,6 +28,40 @@ def native_forced_off() -> bool:
     return os.environ.get("ELITESQL_USE_CTYPES") == "1"
 
 
+class StatementTimeoutTests(unittest.TestCase):
+    def test_a_slow_query_is_interrupted_and_the_database_stays_usable(self):
+        slow = "SELECT count(*) FROM t x JOIN t y ON x.k = y.k"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "timeout.esql"
+            with EliteSQL(path, statement_timeout=0.05) as db:
+                db.query("CREATE TABLE t (k int, n int)")
+                with db.transaction() as txn:
+                    for n in range(3000):
+                        txn.insert("t", {"k": 1, "n": n})
+                with self.assertRaises(EliteSQLError) as caught:
+                    db.query(slow)
+                self.assertEqual(caught.exception.code, EliteSQLError.QUERY_INTERRUPTED)
+                self.assertEqual(db.query("SELECT n FROM t WHERE n = 5")["rows"], [[5]])
+
+    def test_a_disk_reserve_refuses_growth_but_not_deletes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reserve.esql"
+            with EliteSQL(path) as db:
+                db.query("CREATE TABLE t (n int)")
+                db.query("INSERT INTO t (n) VALUES (1), (2)")
+            with EliteSQL(path, min_free_bytes=2**63) as db:
+                with self.assertRaises(EliteSQLError) as caught:
+                    db.query("INSERT INTO t (n) VALUES (3)")
+                self.assertEqual(caught.exception.code, EliteSQLError.DISK_FULL)
+                self.assertEqual(db.query("DELETE FROM t WHERE n = 1"), {"affected": 1})
+
+    def test_a_meaningless_timeout_is_rejected(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for value in (0, -1, float("inf"), float("nan")):
+                with self.assertRaises(ValueError):
+                    EliteSQL(Path(directory) / "never.esql", statement_timeout=value)
+
+
 class AsyncEmbeddedTests(unittest.TestCase):
     def test_calls_run_on_the_given_executor(self):
         names = set()

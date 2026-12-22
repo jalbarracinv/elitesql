@@ -161,6 +161,10 @@ The order of equivalent `AND` predicates does not hide an available index.
 
 `query` and `query_open` requests accept `timeout_ms` (default 30000); Node
 exposes `query(sql, params, {timeoutMs})` and `stream(sql, params, {timeoutMs})`.
+`query_in_txn` and the searches accept it too, with no default. Start the
+server with `--max-statement-timeout <seconds>` to cap all of them, whatever
+the client asks for. Embedded, `EliteSQL(path, statement_timeout=seconds)`
+sets it for every query and search of that handle.
 The deadline covers the whole cursor lifetime. An interruption returns error
 18. Rust callers can use `QueryControl::with_timeout`, `run`, and `cancel`;
 `QueryCursor::control()` can be cloned and cancelled from another thread.
@@ -210,6 +214,24 @@ none of them is a semantic difference:
 | Encryption | not applicable (never leaves the host) | none — use an SSH tunnel or a VPN |
 | Round trip | tens of microseconds | ~0.5 ms local, 10–50 ms across regions |
 
+Give each client only the access it needs. Besides the full-access token, the
+server takes one for reading and writing rows and one for reading:
+
+```bash
+elitesql serve app.esql --tcp 127.0.0.1:7070 --token-file admin.token \
+  --write-token-file app.token --read-token-file reports.token
+```
+
+| Role | Allows |
+|---|---|
+| `read` | `SELECT`, `EXPLAIN`, searches, `health`, `stats` |
+| `write` | also `INSERT`, `UPDATE` and `DELETE` |
+| `admin` | also `CREATE`, `ALTER`, `DROP`, indexes, `checkpoint`, `compact` and `backup` |
+
+Clients pass the token as usual. A request beyond its role gets code 23 and
+runs nothing. Any one of the three tokens is enough to start. Roles cover the
+whole database, not single tables, and a Unix socket always has full access.
+
 The token handshake is sent by the clients themselves when a connection is
 created. The clients do not automatically reconnect: after a disconnect,
 create a new `SidecarClient` and decide at the application level whether an
@@ -245,7 +267,19 @@ Current limits of the server mode, so you can tell what it is not:
   reopen re-validates the WAL.
 - **Connections are capped** (`--max-connections`, default 128) because each one
   costs a thread. Past the cap the server answers with a refusal rather than
-  queueing.
+  queueing. Over TCP, connections that have not authenticated yet are counted
+  apart, up to as many again.
+- **Disk.** `--min-free-mib <n>` refuses inserts and updates with code 19
+  while less than that is free, and lets reads, deletes and `compact` through so
+  space can be recovered. `--max-spill-mib <n>` caps the temporary files of all
+  running queries. Embedded: `min_free_bytes` and `max_spill_bytes` when
+  opening. Both protect by default: 64 MiB stay free (5% of a small disk), and
+  temporary files may take half of the free disk. 0 disables either.
+- **Maintenance.** One `compact` or `backup` at a time; another gets code 22
+  meanwhile. `--max-backups <n>` refuses new backups once the directory holds
+  that many entries. None is ever deleted for you.
+- **Large requests** (over 256 KiB) are taken a few at a time, one per core and
+  at least eight; the rest wait their turn.
 - **Pool your connections.** A thread per connection is cheap until there are
   hundreds of them on a handful of cores. With five hundred concurrent users
   the shop simulation ran 62 % faster, with nine times better user-visible tail
@@ -261,6 +295,12 @@ Current limits of the server mode, so you can tell what it is not:
   compatibility `query` operation buffers at most 10,000 rows. Use
   `query_open/query_next/query_close`, Python `streaming_cursor()`, or Node
   `stream()` for larger unordered results.
+- **Hostile clients are bounded.** Before authenticating, a line is limited to
+  4 KiB (more if the configured token needs it). A wrong token is answered
+  after 250 ms and the third one closes the connection; `stats` counts them as
+  `auth_failures`. A request line must be completed within 30 seconds of its
+  first byte, plus one second per 16 KiB received. Use a long random token:
+  `openssl rand -hex 32`.
 
 Never share a database directory over NFS or SMB instead of using the sidecar.
 Durability relies on `fsync` plus atomic `rename`, and immutable index bases are
@@ -762,6 +802,9 @@ JOIN tags t   ON t.order_id = o.id
 - With more than one table, repeated columns (like `id`) must be qualified: `u.id`. `SELECT *` returns qualified headers (`u.id`, `o.amount`).
 - `RIGHT JOIN` preserves the right table (internally a LEFT with roles swapped).
 - `FULL OUTER JOIN` and `CROSS JOIN` are not supported.
+- A join's intermediate rows may not exceed `total_memory_bytes`: past it the
+  query fails with `MEMORY_LIMIT` (16). The usual cause is a key repeated many
+  times on both sides.
 
 ## Aggregates, GROUP BY and HAVING
 

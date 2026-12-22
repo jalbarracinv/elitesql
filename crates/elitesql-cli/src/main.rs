@@ -54,16 +54,25 @@ EXIT STATUS:
 
 SERVE OPTIONS:
   --tcp <host:port>                  listen on TCP instead of a Unix socket
-  --token-file <path>                shared secret; required with --tcp
+  --token-file <path>                shared secret with full access
+  --write-token-file <path>          secret that may read and write rows, but
+                                     not change tables or indexes, run
+                                     maintenance or take backups
+  --read-token-file <path>           secret that may only read
+                                     (--tcp needs at least one of the three)
   --max-connections <n>              concurrent connection cap (default 128)
   --max-concurrent-statements <n>    statements executing at once inside the
-                                     engine (default 2 x cores; 0 = unbounded)
+                                     engine (default 0: no limit)
   --exit-on-fence                    exit non-zero as soon as the database
                                      refuses writes (failed WAL sync, internal
                                      panic), so a supervisor restarts it and
                                      the reopen re-validates the WAL
   --idle-timeout <seconds>           close connections with no transaction or
                                      cursor after this long without a request
+  --max-statement-timeout <seconds>  longest a statement, cursor or search may
+                                     run, whatever the client asks for
+                                     (default: no maximum; 30 s for a query
+                                     that asks for nothing)
   --txn-timeout <seconds>            roll back a transaction or cursor idle
                                      this long (default 30); its next request
                                      gets code 21 on the same connection
@@ -72,6 +81,16 @@ SERVE OPTIONS:
                                      into <dir>/<name> (the directory must
                                      exist; clients name a backup, never a
                                      path). Without it the op is refused
+
+  --max-backups <n>                  refuse a backup once <dir> holds n entries
+                                     (none is ever deleted; default: no limit)
+  --min-free-mib <n>                 refuse to insert or update rows (code 19)
+                                     while the disk has less than this free
+                                     (default 64, or 5% of a small disk;
+                                     0: no reserve)
+  --max-spill-mib <n>                most disk for the temporary files of all
+                                     running queries (default: half of the
+                                     free disk; 0: no limit)
 
 GLOBAL OPTIONS:
   --memory-mib <n>                   engine memory envelope (default 384). The
@@ -401,6 +420,8 @@ fn run_command(args: &mut Vec<String>) -> Result<ExitCode, String> {
             let mut args = args.clone();
             let tcp = take_option(&mut args, "--tcp")?;
             let token_file = take_option(&mut args, "--token-file")?;
+            let write_token_file = take_option(&mut args, "--write-token-file")?;
+            let read_token_file = take_option(&mut args, "--read-token-file")?;
             let max_connections = match take_option(&mut args, "--max-connections")? {
                 Some(value) => value
                     .parse::<usize>()
@@ -427,12 +448,35 @@ fn run_command(args: &mut Vec<String>) -> Result<ExitCode, String> {
             let idle_timeout = take_option(&mut args, "--idle-timeout")?
                 .map(|value| seconds("--idle-timeout", value))
                 .transpose()?;
+            let max_statement_timeout = take_option(&mut args, "--max-statement-timeout")?
+                .map(|value| seconds("--max-statement-timeout", value))
+                .transpose()?;
             let txn_timeout = take_option(&mut args, "--txn-timeout")?
                 .map(|value| seconds("--txn-timeout", value))
                 .transpose()?
                 .unwrap_or(serve::ServeOptions::default().txn_timeout);
             let backup_dir = take_option(&mut args, "--backup-dir")?.map(std::path::PathBuf::from);
+            let max_backups = take_option(&mut args, "--max-backups")?
+                .map(|value| {
+                    value
+                        .parse::<usize>()
+                        .map_err(|_| format!("--max-backups expects a number, got '{value}'"))
+                })
+                .transpose()?;
             let mut opts = opts;
+            for (name, bytes) in [
+                ("--min-free-mib", &mut opts.min_free_bytes),
+                ("--max-spill-mib", &mut opts.max_spill_bytes),
+            ] {
+                if let Some(value) = take_option(&mut args, name)? {
+                    let parsed = value
+                        .parse::<u64>()
+                        .ok()
+                        .and_then(|mib| mib.checked_mul(1024 * 1024))
+                        .ok_or_else(|| format!("{name} expects a size in MiB, got '{value}'"))?;
+                    *bytes = Some(parsed);
+                }
+            }
             if let Some(value) = take_option(&mut args, "--max-concurrent-statements")? {
                 opts.max_concurrent_statements = value.parse::<usize>().map_err(|_| {
                     format!("--max-concurrent-statements expects a number, got '{value}'")
@@ -440,15 +484,17 @@ fn run_command(args: &mut Vec<String>) -> Result<ExitCode, String> {
             }
             // A token on the command line is visible to every process on the
             // host through `ps`, so it is read from a file or the environment.
-            let token = match token_file {
-                Some(path) => Some(
+            let read_token = |path: Option<String>| -> Result<Option<String>, String> {
+                path.map(|path| {
                     std::fs::read_to_string(&path)
-                        .map_err(|e| format!("cannot read token file '{path}': {e}"))?
-                        .trim()
-                        .to_string(),
-                ),
-                None => std::env::var("ELITESQL_TOKEN").ok(),
+                        .map(|token| token.trim().to_string())
+                        .map_err(|e| format!("cannot read token file '{path}': {e}"))
+                })
+                .transpose()
             };
+            let token = read_token(token_file)?.or_else(|| std::env::var("ELITESQL_TOKEN").ok());
+            let write_token = read_token(write_token_file)?;
+            let read_token = read_token(read_token_file)?;
             // args is ["serve", <db>] plus, without --tcp, the socket path.
             let socket_path = if tcp.is_some() {
                 let [_] = take::<1>(&args).map_err(|_| {
@@ -466,11 +512,15 @@ fn run_command(args: &mut Vec<String>) -> Result<ExitCode, String> {
                     socket_path,
                     tcp,
                     token,
+                    write_token,
+                    read_token,
                     max_connections,
                     exit_on_fence,
                     idle_timeout,
+                    max_statement_timeout,
                     txn_timeout,
                     backup_dir,
+                    max_backups,
                 },
             )?;
             Ok(ExitCode::SUCCESS)

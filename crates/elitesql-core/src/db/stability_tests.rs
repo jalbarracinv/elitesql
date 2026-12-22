@@ -1286,3 +1286,58 @@ fn explicit_checkpoint_reports_an_error_recorded_while_it_runs() {
     db.checkpoint().unwrap();
     assert_eq!(count_rows(&db, "docs"), 21);
 }
+
+/// Waiting for an execution slot counts against the statement's deadline.
+#[test]
+fn a_statement_waiting_for_a_slot_honours_its_deadline() {
+    let slots = StatementSlots::new(1);
+    let held = slots.acquire().unwrap();
+    let control = crate::QueryControl::with_timeout(Duration::from_millis(20)).unwrap();
+    let waited = control.run(|| slots.acquire().map(|_| ()));
+    assert!(matches!(waited, Err(Error::QueryInterrupted(_))));
+    drop(held);
+    assert!(slots.acquire().unwrap().is_some(), "the slot was returned");
+}
+
+/// The automatic reserve must not take over a small volume.
+#[test]
+fn the_automatic_reserve_scales_down_with_the_disk() {
+    let mib = 1024 * 1024;
+    assert_eq!(automatic_reserve(500 * 1024 * mib), 64 * mib);
+    assert_eq!(automatic_reserve(100 * mib), 5 * mib);
+    assert_eq!(automatic_reserve(0), 0);
+}
+
+/// By default the temporary files may take as much as they leave free.
+#[test]
+fn the_automatic_spill_limit_is_half_of_the_free_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Db::create(dir.path().join("spill.esql")).unwrap();
+    let free = 1024 * AUTOMATIC_DISK_MARGIN;
+    let sample = || {
+        *db.shared.spill_space_sample.0.lock_unpoisoned() = Some((
+            Instant::now() + DEADLINE,
+            Some(DiskSpace {
+                free,
+                total: 2 * free,
+            }),
+        ));
+    };
+    sample();
+    db.charge_query_spill(free).unwrap();
+    assert!(matches!(
+        db.charge_query_spill(1),
+        Err(Error::MemoryLimit(_))
+    ));
+    db.release_query_spill(free + 1);
+    // An almost full disk still leaves room for ordinary queries.
+    *db.shared.spill_space_sample.0.lock_unpoisoned() = Some((
+        Instant::now() + DEADLINE,
+        Some(DiskSpace {
+            free: 0,
+            total: free,
+        }),
+    ));
+    db.charge_query_spill(AUTOMATIC_DISK_MARGIN).unwrap();
+    db.release_query_spill(AUTOMATIC_DISK_MARGIN);
+}

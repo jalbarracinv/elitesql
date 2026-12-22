@@ -94,7 +94,9 @@ constants on the class). Two questions decide what to do next:
 | 10 | `DATABASE_LOCKED` | Another process holds the directory | Later |
 | 13 | `READ_ONLY` | Handle opened read-only | No |
 | 16 | `MEMORY_LIMIT` | Operation exceeds its memory pool; split it | With smaller work |
+| 19 | `DISK_FULL` | Free disk is below `min_free_bytes`; the write was not applied | After freeing space |
 | 20 | `AUTH` | Sidecar token missing or wrong | No |
+| 23 | `PERMISSION_DENIED` | The sidecar token's role does not allow the request; nothing was executed | No: use a token with the role it names |
 
 `error.retry_safe` is `True` for 9 and 21; `error.maybe_published` is `True`
 for 17 and 1. A catch-all `except EliteSQLError: retry` duplicates rows on

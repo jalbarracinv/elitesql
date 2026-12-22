@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 # Kept equal to the Rust workspace version by scripts/check-versions.sh.
-__version__ = "0.2.0b6"
+__version__ = "0.2.0b7"
 
 __all__ = [
     "EliteSQL", "SidecarClient", "Snapshot", "Transaction", "SidecarTransaction", "Cursor",
@@ -75,9 +75,11 @@ class EliteSQLError(Exception):
     COMMIT_UNKNOWN = 17    # the write IS published; only its crash durability is
                            # unknown. Never retry blindly: verify, then decide.
     QUERY_INTERRUPTED = 18
+    DISK_FULL = 19         # below min_free_bytes; the write was not applied
     AUTH = 20              # sidecar: missing or wrong token
     TRANSACTION_EXPIRED = 21  # sidecar: rolled back at the deadline; retry as a whole
     SERVER_BUSY = 22       # sidecar: connection limit reached; nothing was executed
+    PERMISSION_DENIED = 23  # sidecar: the token's role does not allow it; nothing was executed
 
     @property
     def retry_safe(self) -> bool:
@@ -513,7 +515,24 @@ class EliteSQL:
 
     def __init__(self, path: str | os.PathLike, durability: Optional[str] = None,
                  read_only: bool = False, lib_path: Optional[str] = None,
-                 memory: Optional[dict[str, Any]] = None, full_fsync: bool = False):
+                 memory: Optional[dict[str, Any]] = None, full_fsync: bool = False,
+                 statement_timeout: Optional[float] = None,
+                 min_free_bytes: Optional[int] = None,
+                 max_spill_bytes: Optional[int] = None):
+        """``statement_timeout`` is the longest, in seconds, that one query or
+        search may run; past it the call raises ``QUERY_INTERRUPTED`` (18).
+        ``None`` sets no limit. A commit in progress is never cut short.
+
+        While the disk has less than ``min_free_bytes`` free, inserts and
+        updates raise ``DISK_FULL`` (19); reads and deletes keep working. The
+        default is 64 MiB, or 5 % of a small disk. ``max_spill_bytes`` caps
+        the temporary files of all running queries, by default at half of the
+        free disk. 0 disables either."""
+        timeout_ms = None
+        if statement_timeout is not None:
+            if not 0 < statement_timeout < float("inf"):
+                raise ValueError("statement_timeout must be a positive number of seconds")
+            timeout_ms = max(1, round(statement_timeout * 1000))
         self._native = None
         self._lib = None
         self._handle: Optional[ctypes.c_void_p] = None
@@ -535,6 +554,9 @@ class EliteSQL:
                     read_only=read_only,
                     full_fsync=full_fsync,
                     memory=memory,
+                    statement_timeout_ms=timeout_ms,
+                    min_free_bytes=min_free_bytes,
+                    max_spill_bytes=max_spill_bytes,
                 )
             except RuntimeError as exc:
                 _rethrow_native(exc)
@@ -552,6 +574,12 @@ class EliteSQL:
             opts["full_fsync"] = True
         if memory is not None:
             opts["memory"] = memory
+        if timeout_ms is not None:
+            opts["statement_timeout_ms"] = timeout_ms
+        if min_free_bytes is not None:
+            opts["min_free_bytes"] = min_free_bytes
+        if max_spill_bytes is not None:
+            opts["max_spill_bytes"] = max_spill_bytes
         options = json.dumps(opts) if opts else None
         status = self._lib.elitesql_open(
             str(path).encode(), options.encode() if options else None, ctypes.byref(handle)

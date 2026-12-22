@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "elitesql"
-version = "0.2.0b6"
+version = "0.2.0b7"
 description = "EliteSQL: embedded SQL, MVCC, BM25 and HNSW vector database for Python (native PyO3 extension, asyncio, and bundled sidecar CLI)"
 readme = "README.md"
 requires-python = ">=3.9"

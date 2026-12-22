@@ -496,6 +496,11 @@ import os
 db = SidecarClient(host="db-host", port=7070, token=os.environ["ELITESQL_TOKEN"])
 ```
 
+Da a la aplicación un token limitado: `--write-token-file` permite leer y
+escribir filas, y `--read-token-file` solo leer. Reserva el de `--token-file`
+para migraciones, índices, mantenimiento y copias. Una operación no permitida
+devuelve el código 23 y no ejecuta nada.
+
 TCP no cifra el tráfico. Enlaza a loopback y usa túnel SSH, VPN o una red
 privada. Las transacciones del sidecar están ligadas a una conexión y usan las
 operaciones `begin`, `query_in_txn`, `commit` y `rollback`, no sentencias SQL

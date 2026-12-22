@@ -503,6 +503,8 @@ fn parse_indexing_mode(s: &str) -> PyResult<IndexingMode> {
 #[pyclass(name = "NativeDb")]
 pub struct NativeDb {
     db: Mutex<Option<Arc<Db>>>,
+    /// Deadline of each query and search; `None` lets them run to the end.
+    statement_timeout: Option<Duration>,
     /// Open snapshots and transactions. Each pins engine state (a snapshot
     /// version, the process lock), so `close` ends them before closing.
     snapshots: Mutex<Vec<Weak<Mutex<Option<Snapshot>>>>>,
@@ -520,6 +522,17 @@ impl Drop for NativeDb {
             let db = self.db.get_mut().unwrap_or_else(|p| p.into_inner()).take();
             std::mem::forget(db);
         }
+    }
+}
+
+/// Runs one query or search under the deadline chosen when opening.
+fn with_deadline<T>(
+    timeout: Option<Duration>,
+    execute: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    match timeout {
+        Some(timeout) => elitesql_core::QueryControl::with_timeout(timeout)?.run(execute),
+        None => execute(),
     }
 }
 
@@ -546,7 +559,8 @@ impl NativeDb {
 #[pymethods]
 impl NativeDb {
     #[new]
-    #[pyo3(signature = (path, durability=None, read_only=false, full_fsync=false, memory=None))]
+    #[pyo3(signature = (path, durability=None, read_only=false, full_fsync=false, memory=None, statement_timeout_ms=None, min_free_bytes=None, max_spill_bytes=None))]
+    #[allow(clippy::too_many_arguments)]
     fn new(
         py: Python<'_>,
         path: String,
@@ -554,11 +568,16 @@ impl NativeDb {
         read_only: bool,
         full_fsync: bool,
         memory: Option<&Bound<'_, PyDict>>,
+        statement_timeout_ms: Option<u64>,
+        min_free_bytes: Option<u64>,
+        max_spill_bytes: Option<u64>,
     ) -> PyResult<Self> {
         let mut opts = DbOptions {
             durability: parse_durability(durability.as_deref())?,
             read_only,
             full_fsync,
+            min_free_bytes,
+            max_spill_bytes,
             ..DbOptions::default()
         };
         if let Some(mem) = memory {
@@ -602,6 +621,7 @@ impl NativeDb {
             .map_err(map_err)?;
         Ok(Self {
             db: Mutex::new(Some(Arc::new(db))),
+            statement_timeout: statement_timeout_ms.map(Duration::from_millis),
             snapshots: Mutex::new(Vec::new()),
             txns: Mutex::new(Vec::new()),
             owner_pid: std::process::id(),
@@ -649,10 +669,12 @@ impl NativeDb {
         let db = self.get_db()?;
         let bound = extract_params(params)?;
         let out = py
-            .detach(|| match &bound {
-                BoundParams::None => db.query(sql),
-                BoundParams::Positional(vals) => db.query_params(sql, vals),
-                BoundParams::Named(rec) => db.query_named_params(sql, rec),
+            .detach(|| {
+                with_deadline(self.statement_timeout, || match &bound {
+                    BoundParams::None => db.query(sql),
+                    BoundParams::Positional(vals) => db.query_params(sql, vals),
+                    BoundParams::Named(rec) => db.query_named_params(sql, rec),
+                })
             })
             .map_err(map_err)?;
         output_to_py(py, out)
@@ -729,7 +751,11 @@ impl NativeDb {
             ranges,
         };
         let hits = py
-            .detach(|| db.search_vector(table, column, &qvec, top_k, &opts))
+            .detach(|| {
+                with_deadline(self.statement_timeout, || {
+                    db.search_vector(table, column, &qvec, top_k, &opts)
+                })
+            })
             .map_err(map_err)?;
         let out = PyList::empty(py);
         for hit in &hits {
@@ -767,7 +793,11 @@ impl NativeDb {
             highlight: py_highlight(highlight)?,
         };
         let hits = py
-            .detach(|| db.search_text_with(table, column, query, top_k, &options))
+            .detach(|| {
+                with_deadline(self.statement_timeout, || {
+                    db.search_text_with(table, column, query, top_k, &options)
+                })
+            })
             .map_err(map_err)?;
         let out = PyList::empty(py);
         for hit in &hits {
@@ -813,7 +843,7 @@ impl NativeDb {
                     ranges,
                     match_all,
                 };
-                db.search_hybrid(table, &query)
+                with_deadline(self.statement_timeout, || db.search_hybrid(table, &query))
             })
             .map_err(map_err)?;
         let out = PyList::empty(py);
@@ -841,7 +871,10 @@ impl NativeDb {
         let db = self.get_db()?;
         let txn = Arc::new(Mutex::new(Some(py.detach(|| db.begin()))));
         register(&self.txns, &txn);
-        Ok(NativeTxn { txn })
+        Ok(NativeTxn {
+            txn,
+            statement_timeout: self.statement_timeout,
+        })
     }
 
     fn checkpoint(&self, py: Python<'_>) -> PyResult<()> {
@@ -971,6 +1004,7 @@ impl NativeSnapshot {
 
 #[pyclass(name = "NativeTxn")]
 pub struct NativeTxn {
+    statement_timeout: Option<Duration>,
     txn: Arc<Mutex<Option<Txn>>>,
 }
 
@@ -990,11 +1024,11 @@ impl NativeTxn {
                 let txn = guard
                     .as_mut()
                     .ok_or_else(|| Error::InvalidArgument("transaction is closed".into()))?;
-                match &bound {
+                with_deadline(self.statement_timeout, || match &bound {
                     BoundParams::None => txn.query(sql),
                     BoundParams::Positional(vals) => txn.query_params(sql, vals),
                     BoundParams::Named(rec) => txn.query_named(sql, rec),
-                }
+                })
             })
             .map_err(map_err)?;
         output_to_py(py, out)

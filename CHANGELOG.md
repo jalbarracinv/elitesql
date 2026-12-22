@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.2.0-beta.7 (`0.2.0b7` on PyPI) — 2026-12-21
+
+Token roles, and sidecar hardening against hostile clients. No client change
+is needed, and existing tokens keep full access.
+
+- Sidecar: `--write-token-file` and `--read-token-file` add tokens that may
+  only read and write rows, or only read. Changing tables or indexes,
+  maintenance and backups need the `--token-file` (or `ELITESQL_TOKEN`) one.
+  A refused request gets the new code 23 (`PERMISSION_DENIED`) and runs
+  nothing. TCP starts with any one of the three.
+- Rust: `statement_kind(sql)` tells whether a statement reads, writes rows or
+  changes the schema, without running it.
+
+- Fixed: a JOIN could take all the memory of the machine. Its rows were
+  collected with no bound and without looking at the deadline, so one `SELECT`
+  over a key repeated on both sides stopped the process, embedded or served.
+  A join whose intermediate rows exceed `total_memory_bytes` now fails with
+  `MEMORY_LIMIT` (16), and the deadline is honoured inside it. **A very large
+  join that used to succeed may need a larger `total_memory_bytes`** (sidecar:
+  `--memory-mib`).
+- Python and C: `EliteSQL(path, statement_timeout=seconds)` (also
+  `AsyncEliteSQL`; `statement_timeout_ms` in the C options) interrupts a query
+  or search that runs longer, with `QUERY_INTERRUPTED` (18). Off by default.
+- `min_free_bytes` (Rust, Python and C; sidecar `--min-free-mib`): inserts and
+  updates are refused with the new code 19 (`DISK_FULL`) while the disk has less
+  than that free, instead of filling it until a failed WAL write fences the
+  database. Reads, deletes and compaction keep working. By default 64 MiB are
+  kept free, or 5% of a small disk; 0 disables it.
+- `max_spill_bytes` (sidecar `--max-spill-mib`) caps the temporary files of all
+  running queries, by default at half of the free disk; 0 disables it.
+- Fixed the `serve` help: `--max-concurrent-statements` has no limit by default.
+- Bulk changes over foreign keys are no longer quadratic, nor is
+  `ON DELETE CASCADE`. They ran with the commit lock held, stopping every other
+  writer. Deleting 3,000 parents with one child each, among 20,000: 15.2 s
+  before, 0.03 s now.
+- Sidecar: one `compact` or `backup` at a time (another gets code 22), an
+  optional `--max-backups <n>`, and a bound on how many requests over 256 KiB
+  are in memory at once; the others wait.
+- Rust: `Error::DiskFull`, and `DbOptions` has two new fields. Code that matches
+  every `Error` or builds `DbOptions` without `..Default::default()` needs them.
+- Sidecar: `--max-statement-timeout <seconds>` caps what a client may ask for
+  in `timeout_ms`. `query_in_txn` and the searches accept `timeout_ms` too.
+- A statement waiting for one of the `--max-concurrent-statements` slots now
+  gives up at its deadline.
+- An interrupted cursor is closed. Asking it for more rows used to answer
+  "done", as if they had all been delivered.
+- Connections that have not authenticated no longer use the
+  `--max-connections` places, and refusing one no longer stops the server from
+  accepting others.
+- A line sent before authenticating is limited to 4 KiB (more if the
+  configured token needs it) instead of 8 MiB.
+- A wrong token is answered after 250 ms and the third one closes the
+  connection, even if it had authenticated. `stats` reports `auth_failures`, the log reports the peer, and
+  the server warns at startup about a token shorter than 32 characters.
+- A request line must be completed within 30 seconds of its first byte, plus
+  one second per 16 KiB received. An unfinished line used to hold its
+  connection, and its thread, indefinitely.
+
 ## 0.2.0-beta.6 (`0.2.0b6` on PyPI) — 2026-12-21
 
 Vectors in binary over the sidecar.

@@ -16,11 +16,24 @@ use std::cell::RefCell;
 use std::ffi::{c_char, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 use elitesql_core::{jsonio, Db, DbOptions, Durability, Error};
 
 pub struct EliteSql {
     db: Db,
+    statement_timeout: Option<Duration>,
+}
+
+/// Runs one query or search under the deadline chosen when opening.
+fn with_deadline<T>(
+    timeout: Option<Duration>,
+    execute: impl FnOnce() -> Result<T, Error>,
+) -> Result<T, Error> {
+    match timeout {
+        Some(timeout) => elitesql_core::QueryControl::with_timeout(timeout)?.run(execute),
+        None => execute(),
+    }
 }
 
 pub struct EliteSqlSnapshot {
@@ -29,6 +42,7 @@ pub struct EliteSqlSnapshot {
 
 pub struct EliteSqlTxn {
     txn: Mutex<Option<elitesql_core::Txn>>,
+    statement_timeout: Option<Duration>,
 }
 
 const PANIC_CODE: u32 = 100;
@@ -136,7 +150,10 @@ pub unsafe extern "C" fn elitesql_free_string(s: *mut c_char) {
 
 /// Open (creating if missing) a database. `options_json` may be NULL or a
 /// JSON object: {"durability": "safe"|"balanced"|"fast", "read_only"?: bool,
-/// "full_fsync"?: bool (macOS drive-cache flush), "memory"?: {...}}.
+/// "full_fsync"?: bool (macOS drive-cache flush), "statement_timeout_ms"?: n
+/// (longest a query or search may run; code 18 past it), "min_free_bytes"?: n
+/// (free disk below which writes that add data get code 19),
+/// "max_spill_bytes"?: n (temporary files of all queries), "memory"?: {...}}.
 ///
 /// # Safety
 /// `path`/`options_json` must be valid NUL-terminated strings; `out` valid.
@@ -149,6 +166,7 @@ pub unsafe extern "C" fn elitesql_open(
     guard(|| {
         let path = unsafe { cstr(path)? };
         let mut opts = DbOptions::default();
+        let mut statement_timeout = None;
         if !options_json.is_null() {
             let raw = unsafe { cstr(options_json)? };
             if !raw.trim().is_empty() {
@@ -170,6 +188,24 @@ pub unsafe extern "C" fn elitesql_open(
                 }
                 if let Some(full) = j.get("full_fsync").and_then(|r| r.as_bool()) {
                     opts.full_fsync = full;
+                }
+                for (name, bytes) in [
+                    ("min_free_bytes", &mut opts.min_free_bytes),
+                    ("max_spill_bytes", &mut opts.max_spill_bytes),
+                ] {
+                    if let Some(value) = j.get(name).filter(|v| !v.is_null()) {
+                        *bytes = Some(value.as_u64().ok_or_else(|| {
+                            Error::InvalidArgument(format!("{name} must be an unsigned integer"))
+                        })?);
+                    }
+                }
+                if let Some(value) = j.get("statement_timeout_ms").filter(|v| !v.is_null()) {
+                    statement_timeout =
+                        Some(Duration::from_millis(value.as_u64().ok_or_else(|| {
+                            Error::InvalidArgument(
+                                "statement_timeout_ms must be an unsigned integer".into(),
+                            )
+                        })?));
                 }
                 if let Some(memory) = j.get("memory") {
                     if !memory.is_object() {
@@ -223,7 +259,12 @@ pub unsafe extern "C" fn elitesql_open(
         if out.is_null() {
             return Err(Error::InvalidArgument("null output pointer".into()));
         }
-        unsafe { *out = Box::into_raw(Box::new(EliteSql { db })) };
+        unsafe {
+            *out = Box::into_raw(Box::new(EliteSql {
+                db,
+                statement_timeout,
+            }))
+        };
         Ok(())
     })
 }
@@ -257,7 +298,7 @@ pub unsafe extern "C" fn elitesql_query(
     guard(|| {
         let handle = unsafe { db_ref(db)? };
         let sql = unsafe { cstr(sql)? };
-        let out = handle.db.query(sql)?;
+        let out = with_deadline(handle.statement_timeout, || handle.db.query(sql))?;
         out_string(result_json, jsonio::output_to_json(&out).to_string())
     })
 }
@@ -281,7 +322,9 @@ pub unsafe extern "C" fn elitesql_query_params(
         let raw = unsafe { cstr(params_json)? };
         let params: serde_json::Value = serde_json::from_str(raw)
             .map_err(|error| Error::InvalidArgument(format!("SQL params: {error}")))?;
-        let out = jsonio::query_with_params_json(&handle.db, sql, &params)?;
+        let out = with_deadline(handle.statement_timeout, || {
+            jsonio::query_with_params_json(&handle.db, sql, &params)
+        })?;
         out_string(result_json, jsonio::output_to_json(&out).to_string())
     })
 }
@@ -303,6 +346,7 @@ pub unsafe extern "C" fn elitesql_txn_begin(db: *mut EliteSql, out: *mut *mut El
         unsafe {
             *out = Box::into_raw(Box::new(EliteSqlTxn {
                 txn: Mutex::new(Some(handle.db.begin())),
+                statement_timeout: handle.statement_timeout,
             }))
         };
         Ok(())
@@ -329,11 +373,15 @@ pub unsafe extern "C" fn elitesql_txn_query_params(
         let raw = unsafe { cstr(params_json)? };
         let params: serde_json::Value = serde_json::from_str(raw)
             .map_err(|error| Error::InvalidArgument(format!("SQL params: {error}")))?;
+        // SAFETY: `txn` is live by contract; `txn_guard` rejects null first.
         let mut guard = unsafe { txn_guard(txn)? };
+        let timeout = unsafe { (*txn).statement_timeout };
         let transaction = guard
             .as_mut()
             .ok_or_else(|| Error::InvalidArgument("transaction is already closed".into()))?;
-        let out = jsonio::query_txn_with_params_json(transaction, sql, &params)?;
+        let out = with_deadline(timeout, || {
+            jsonio::query_txn_with_params_json(transaction, sql, &params)
+        })?;
         out_string(result_json, jsonio::output_to_json(&out).to_string())
     })
 }
@@ -521,7 +569,9 @@ pub unsafe extern "C" fn elitesql_search_vector(
         let raw = unsafe { cstr(params_json)? };
         let p: serde_json::Value = serde_json::from_str(raw)
             .map_err(|e| Error::InvalidArgument(format!("params: {e}")))?;
-        let result = jsonio::search_vector_json(&handle.db, &p)?;
+        let result = with_deadline(handle.statement_timeout, || {
+            jsonio::search_vector_json(&handle.db, &p)
+        })?;
         out_string(result_json, result.to_string())
     })
 }
@@ -582,7 +632,9 @@ pub unsafe extern "C" fn elitesql_search_text(
         let raw = unsafe { cstr(params_json)? };
         let p: serde_json::Value = serde_json::from_str(raw)
             .map_err(|e| Error::InvalidArgument(format!("params: {e}")))?;
-        let result = jsonio::search_text_json(&handle.db, &p)?;
+        let result = with_deadline(handle.statement_timeout, || {
+            jsonio::search_text_json(&handle.db, &p)
+        })?;
         out_string(result_json, result.to_string())
     })
 }
@@ -603,7 +655,9 @@ pub unsafe extern "C" fn elitesql_search_hybrid(
         let raw = unsafe { cstr(params_json)? };
         let p: serde_json::Value = serde_json::from_str(raw)
             .map_err(|e| Error::InvalidArgument(format!("params: {e}")))?;
-        let result = jsonio::search_hybrid_json(&handle.db, &p)?;
+        let result = with_deadline(handle.statement_timeout, || {
+            jsonio::search_hybrid_json(&handle.db, &p)
+        })?;
         out_string(result_json, result.to_string())
     })
 }

@@ -23,3 +23,78 @@ pub(crate) use exec::{
     execute_txn_positional_bounded,
 };
 pub use exec::{QueryCursor, QueryOutput};
+
+/// What a SQL statement does to the database, for callers that authorize
+/// statements before running them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatementKind {
+    /// SELECT and EXPLAIN: changes nothing.
+    Read,
+    /// INSERT, UPDATE and DELETE: changes rows.
+    Write,
+    /// CREATE, ALTER and DROP: changes tables or indexes.
+    Schema,
+}
+
+/// Classifies `sql` with the same parser that executes it, so comments, case
+/// or spacing cannot disguise a statement. Nothing runs.
+pub fn statement_kind(sql: &str) -> crate::Result<StatementKind> {
+    use ast::Statement;
+    // No wildcard arm: a new statement must be classified to compile.
+    Ok(match parser::parse_cached(sql)? {
+        Statement::Select(_) | Statement::Explain(_) => StatementKind::Read,
+        Statement::Insert { .. } | Statement::Update { .. } | Statement::Delete { .. } => {
+            StatementKind::Write
+        }
+        Statement::CreateTable { .. }
+        | Statement::CreateIndex { .. }
+        | Statement::DropTable { .. }
+        | Statement::DropIndex { .. }
+        | Statement::AddColumn { .. }
+        | Statement::DropColumn { .. }
+        | Statement::RenameTable { .. }
+        | Statement::RenameColumn { .. } => StatementKind::Schema,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{statement_kind, StatementKind};
+
+    #[test]
+    fn statements_are_classified_by_what_they_change() {
+        for (kind, statements) in [
+            (
+                StatementKind::Read,
+                &["SELECT n FROM t", "EXPLAIN SELECT n FROM t"][..],
+            ),
+            (
+                StatementKind::Write,
+                &[
+                    "INSERT INTO t (n) VALUES (1)",
+                    "UPDATE t SET n = 1",
+                    "DELETE FROM t",
+                ],
+            ),
+            (
+                StatementKind::Schema,
+                &[
+                    "CREATE TABLE t (n int)",
+                    "CREATE INDEX ON t (n)",
+                    "DROP TABLE t",
+                    "  dRoP\n table IF EXISTS t",
+                    "DROP INDEX ON t (n)",
+                    "ALTER TABLE t ADD COLUMN m int",
+                    "ALTER TABLE t DROP COLUMN n",
+                    "ALTER TABLE t RENAME TO u",
+                    "ALTER TABLE t RENAME COLUMN n TO m",
+                ],
+            ),
+        ] {
+            for sql in statements {
+                assert_eq!(statement_kind(sql).unwrap(), kind, "{sql}");
+            }
+        }
+        assert!(statement_kind("SELECT n FROM t; DROP TABLE t").is_err());
+    }
+}

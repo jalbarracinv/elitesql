@@ -80,6 +80,9 @@ class AsyncEliteSQL:
         memory: Optional[dict[str, Any]] = None,
         full_fsync: bool = False,
         executor: Optional[concurrent.futures.Executor] = None,
+        statement_timeout: Optional[float] = None,
+        min_free_bytes: Optional[int] = None,
+        max_spill_bytes: Optional[int] = None,
     ):
         self._executor = executor
         self._db = EliteSQL(
@@ -89,6 +92,9 @@ class AsyncEliteSQL:
             lib_path=lib_path,
             memory=memory,
             full_fsync=full_fsync,
+            statement_timeout=statement_timeout,
+            min_free_bytes=min_free_bytes,
+            max_spill_bytes=max_spill_bytes,
         )
 
     async def _run(self, fn: Callable[..., T], *args: Any) -> T:

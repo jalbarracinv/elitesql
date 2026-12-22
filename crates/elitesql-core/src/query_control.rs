@@ -45,7 +45,8 @@ impl QueryControl {
     pub(crate) fn current() -> Option<Self> {
         CURRENT.with(|current| current.borrow().clone())
     }
-    pub(crate) fn remaining(&self) -> Option<Duration> {
+    /// Time left before the deadline, zero once it passed; `None` without one.
+    pub fn remaining(&self) -> Option<Duration> {
         self.deadline
             .map(|deadline| deadline.saturating_duration_since(Instant::now()))
     }

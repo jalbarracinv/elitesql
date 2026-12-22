@@ -10,7 +10,7 @@ pub(super) struct SpillSorter<'a> {
     buffer_bytes: usize,
     largest_row: usize,
     spill_dir: PathBuf,
-    runs: SpillFiles,
+    runs: SpillFiles<'a>,
 }
 
 impl<'a> SpillSorter<'a> {
@@ -28,7 +28,7 @@ impl<'a> SpillSorter<'a> {
             buffer_bytes: 0,
             largest_row: 0,
             spill_dir,
-            runs: SpillFiles(Vec::new()),
+            runs: SpillFiles::new(db),
         })
     }
 
@@ -52,7 +52,7 @@ impl<'a> SpillSorter<'a> {
         if keep == 0 {
             return false;
         }
-        if self.buffer.len() < keep || !self.runs.0.is_empty() {
+        if self.buffer.len() < keep || !self.runs.paths.is_empty() {
             return true;
         }
         let worst = &self.buffer[0];
@@ -152,7 +152,7 @@ impl<'a> SpillSorter<'a> {
         self.sort_and_prune();
         fs::create_dir_all(&self.spill_dir)?;
         let path = self.spill_dir.join(format!("query-{}.run", Ulid::new()));
-        self.runs.0.push(path.clone());
+        self.runs.paths.push(path.clone());
         let file = File::create(&path)?;
         let mut writer = BufWriter::new(file);
         for row in &self.buffer {
@@ -161,6 +161,7 @@ impl<'a> SpillSorter<'a> {
         writer.flush()?;
         let bytes = writer.get_ref().metadata()?.len();
         self.db.record_query_spill(bytes);
+        self.runs.charge(bytes)?;
         self.buffer.clear();
         self.buffer_bytes = 0;
         Ok(())
@@ -181,7 +182,7 @@ impl<'a> SpillSorter<'a> {
         limit: Option<usize>,
         mut visit: impl FnMut(SortedOutputRow) -> Result<()>,
     ) -> Result<()> {
-        if self.runs.0.is_empty() {
+        if self.runs.paths.is_empty() {
             self.sort_and_prune();
             let take = limit.unwrap_or(usize::MAX);
             for row in self.buffer.drain(..).skip(offset).take(take) {
@@ -193,13 +194,13 @@ impl<'a> SpillSorter<'a> {
         let fan_in = (self.budget / self.largest_row.saturating_add(8192).max(1)).clamp(2, 32);
         let reader_bytes = (self.budget / (fan_in * 4)).clamp(1, 8192);
         let specs = Arc::new(self.specs.clone());
-        while self.runs.0.len() > fan_in {
-            let previous = SpillFiles(std::mem::take(&mut self.runs.0));
-            for group in previous.0.chunks(fan_in) {
+        while self.runs.paths.len() > fan_in {
+            let previous = std::mem::replace(&mut self.runs, SpillFiles::new(self.db));
+            for group in previous.paths.chunks(fan_in) {
                 let path = self
                     .spill_dir
                     .join(format!("query-merge-{}.run", Ulid::new()));
-                self.runs.0.push(path.clone());
+                self.runs.paths.push(path.clone());
                 let mut writer = BufWriter::with_capacity(reader_bytes, File::create(&path)?);
                 merge_sorted_runs(
                     self.db,
@@ -210,20 +211,28 @@ impl<'a> SpillSorter<'a> {
                     |row| write_sorted_row(&mut writer, &row),
                 )?;
                 writer.flush()?;
-                self.db
-                    .record_query_spill(writer.get_ref().metadata()?.len());
+                let bytes = writer.get_ref().metadata()?.len();
+                self.db.record_query_spill(bytes);
+                self.runs.charge(bytes)?;
             }
         }
         let take = limit.unwrap_or(usize::MAX);
         let stop = offset.saturating_add(take);
         let mut seen = 0usize;
-        merge_sorted_runs(self.db, &self.runs.0, specs, stop, reader_bytes, |row| {
-            if seen >= offset {
-                visit(row)?;
-            }
-            seen += 1;
-            Ok(())
-        })
+        merge_sorted_runs(
+            self.db,
+            &self.runs.paths,
+            specs,
+            stop,
+            reader_bytes,
+            |row| {
+                if seen >= offset {
+                    visit(row)?;
+                }
+                seen += 1;
+                Ok(())
+            },
+        )
     }
 }
 

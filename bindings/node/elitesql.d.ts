@@ -43,8 +43,10 @@ export class EliteSQLError extends Error {
   static MEMORY_LIMIT: number;
   static COMMIT_UNKNOWN: number;
   static QUERY_INTERRUPTED: number;
+  static DISK_FULL: number;
   static AUTH: number;
   static TRANSACTION_EXPIRED: number;
+  static PERMISSION_DENIED: number;
 }
 
 export class SidecarClient {

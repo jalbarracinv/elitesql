@@ -382,6 +382,142 @@ fn unindexed_grace_hash_join_is_bounded_even_for_a_hot_key() {
     assert!(spill_dir.read_dir().unwrap().next().is_none());
 }
 
+/// A key repeated on both sides makes the output quadratic. It used to be
+/// materialized without any bound, whatever the memory options said.
+#[test]
+fn a_join_cannot_outgrow_the_memory_envelope() {
+    let dir = tempfile::tempdir().unwrap();
+    let mib = 1024 * 1024;
+    let db = Db::create_with(
+        dir.path().join("join-limit.esql"),
+        DbOptions {
+            memory: MemoryOptions {
+                total_memory_bytes: 16 * mib,
+                query_pool_bytes: 4 * mib,
+                query_working_bytes: mib,
+                index_delta_pool_bytes: 4 * mib,
+                maintenance_pool_bytes: 4 * mib,
+                reserved_memory_bytes: mib,
+                ..MemoryOptions::default()
+            },
+            ..DbOptions::default()
+        },
+    )
+    .unwrap();
+    for table in ["hashed", "indexed"] {
+        db.query(&format!("CREATE TABLE {table} (k int, n int)"))
+            .unwrap();
+        let values: Vec<String> = (0..1_000).map(|n| format!("(1, {n})")).collect();
+        db.query(&format!(
+            "INSERT INTO {table} (k, n) VALUES {}",
+            values.join(",")
+        ))
+        .unwrap();
+    }
+    db.query("CREATE INDEX ON indexed (k)").unwrap();
+    for table in ["hashed", "indexed"] {
+        let error = db
+            .query(&format!(
+                "SELECT count(*) FROM {table} x JOIN {table} y ON x.k = y.k"
+            ))
+            .unwrap_err();
+        assert!(matches!(error, Error::MemoryLimit(_)), "{table}: {error}");
+        // The same join, selective enough to fit, still works.
+        let few = rows(
+            db.query(&format!(
+                "SELECT count(*) FROM {table} x JOIN {table} y ON x.k = y.k WHERE x.n = 5"
+            ))
+            .unwrap(),
+        );
+        assert_eq!(few, vec![vec![Value::Int64(1_000)]]);
+    }
+}
+
+/// The cap covers what is on disk at once, and a refused query gives it back.
+#[test]
+fn temporary_files_stay_under_the_cap() {
+    let dir = tempfile::tempdir().unwrap();
+    let spill_dir = dir.path().join("spill");
+    let path = dir.path().join("spill-cap.esql");
+    let open = |max_spill_bytes| {
+        Db::open_or_create_with(
+            &path,
+            DbOptions {
+                memory: MemoryOptions {
+                    query_working_bytes: 4096,
+                    spill_directory: Some(spill_dir.clone()),
+                    ..MemoryOptions::default()
+                },
+                max_spill_bytes,
+                ..DbOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let sort = "SELECT n, body FROM t ORDER BY body";
+    let join = "SELECT count(*) FROM t x JOIN t y ON x.n = y.n";
+    let spilled = {
+        let db = open(Some(0));
+        db.query("CREATE TABLE t (n int, body text)").unwrap();
+        let values: Vec<String> = (0..500)
+            .map(|n| format!("({n}, '{:0>100}')", (n * 7919) % 500))
+            .collect();
+        db.query(&format!(
+            "INSERT INTO t (n, body) VALUES {}",
+            values.join(",")
+        ))
+        .unwrap();
+        assert_eq!(rows(db.query(sort).unwrap()).len(), 500);
+        db.query(join).unwrap();
+        db.query_memory_stats().spilled_bytes
+    };
+    assert!(spilled > 20_000, "the queries must spill: {spilled}");
+    let db = open(Some(20_000));
+    for sql in [sort, join] {
+        // Twice: what the first refusal held must be free again.
+        for _ in 0..2 {
+            let error = db.query(sql).unwrap_err();
+            assert!(matches!(error, Error::MemoryLimit(_)), "{sql}: {error}");
+        }
+    }
+    assert!(spill_dir.read_dir().unwrap().next().is_none());
+    // One query under the cap can run any number of times.
+    for _ in 0..5 {
+        db.query("SELECT n, body FROM t WHERE n < 40 ORDER BY body")
+            .unwrap();
+    }
+}
+
+/// Below the reserve only what adds data is refused.
+#[test]
+fn a_disk_inside_the_reserve_refuses_only_growth() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("reserve.esql");
+    let options = |min_free_bytes| DbOptions {
+        min_free_bytes: Some(min_free_bytes),
+        ..DbOptions::default()
+    };
+    {
+        let db = Db::create_with(&path, options(1)).unwrap();
+        db.query("CREATE TABLE t (n int)").unwrap();
+        db.query("INSERT INTO t (n) VALUES (1), (2)").unwrap();
+    }
+    let db = Db::open_with(&path, options(u64::MAX)).unwrap();
+    for sql in ["INSERT INTO t (n) VALUES (3)", "UPDATE t SET n = 9"] {
+        let error = db.query(sql).unwrap_err();
+        assert!(matches!(error, Error::DiskFull(_)), "{sql}: {error}");
+        assert_eq!(error.code(), 19);
+    }
+    assert!(
+        db.write_fence().is_none(),
+        "the database must not be fenced"
+    );
+    db.query("DELETE FROM t WHERE n = 1").unwrap();
+    db.compact().unwrap();
+    let left = rows(db.query("SELECT n FROM t").unwrap());
+    assert_eq!(left, vec![vec![Value::Int64(2)]]);
+}
+
 #[test]
 fn zero_memory_settings_are_rejected() {
     let dir = tempfile::tempdir().unwrap();

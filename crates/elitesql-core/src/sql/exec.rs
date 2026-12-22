@@ -182,7 +182,13 @@ impl QueryCursor<'_> {
             self.batch = Vec::new().into_iter();
             self._memory.take();
             // Each batch takes an execution slot; an idle cursor holds none.
-            let _slot = self.db.statement_slot();
+            let _slot = match self.db.statement_slot() {
+                Ok(slot) => slot,
+                Err(error) => {
+                    self.done = true;
+                    return Some(Err(error));
+                }
+            };
             // A key-driven batch holds a handful of rows; only a scan can fill
             // the whole working budget. Reserve accordingly and settle below
             // on twice what the fetched batch holds.
@@ -728,7 +734,7 @@ fn execute_statement(
     // A SELECT resolves its plan once and admits from it; everything else
     // derives its tier from the statement alone.
     if let Statement::Select(stmt) = &statement {
-        let _slot = db.statement_slot();
+        let _slot = db.statement_slot()?;
         let resolved = resolve_query(db, stmt)?;
         let mut reservation = GrowingReservation::admit(db, resolved_select_tier(stmt, &resolved))?;
         return exec_select_resolved(db, stmt, resolved, &mut reservation);
@@ -1985,13 +1991,35 @@ fn sorted_row_bytes(row: &SortedOutputRow) -> usize {
 /// Owns spill paths so every early-return/error path removes its temporary
 /// files. Files are intentionally outside the database format and never need
 /// recovery.
-struct SpillFiles(Vec<PathBuf>);
+/// The temporary files of one operator, removed on drop, and the bytes they
+/// hold of the database-wide `max_spill_bytes`.
+struct SpillFiles<'a> {
+    db: &'a Db,
+    paths: Vec<PathBuf>,
+    bytes: u64,
+}
 
-impl Drop for SpillFiles {
+impl<'a> SpillFiles<'a> {
+    fn new(db: &'a Db) -> Self {
+        Self {
+            db,
+            paths: Vec::new(),
+            bytes: 0,
+        }
+    }
+
+    fn charge(&mut self, bytes: u64) -> Result<()> {
+        self.bytes += bytes;
+        self.db.charge_query_spill(bytes)
+    }
+}
+
+impl Drop for SpillFiles<'_> {
     fn drop(&mut self) {
-        for path in &self.0 {
+        for path in &self.paths {
             let _ = fs::remove_file(path);
         }
+        self.db.release_query_spill(self.bytes);
     }
 }
 
@@ -3536,7 +3564,10 @@ fn exec_select_resolved(
     // Residual predicate.
     if !residual.is_empty() {
         let mut kept = Vec::with_capacity(rows.len());
-        for row in rows {
+        for (index, row) in rows.into_iter().enumerate() {
+            if index.is_multiple_of(CONTROL_CHECK_ROWS) {
+                crate::query_control::check_current()?;
+            }
             if eval_all(&row, &residual)? {
                 kept.push(row);
             }
@@ -4445,7 +4476,10 @@ fn exec_aggregate(
         order.push(Vec::new());
         groups.insert(Vec::new(), (Vec::new(), new_states(&specs)));
     }
-    for row in &rows {
+    for (index, row) in rows.iter().enumerate() {
+        if index.is_multiple_of(CONTROL_CHECK_ROWS) {
+            crate::query_control::check_current()?;
+        }
         let key_vals: Vec<Value> = group_cols
             .iter()
             .map(|(ti, c)| col_value(row, *ti, c))
@@ -4543,6 +4577,47 @@ fn exec_aggregate(
     })
 }
 
+/// The rows a join has produced so far. A join materializes its output before
+/// filtering, grouping or sorting it, and a key repeated on both sides makes
+/// that output quadratic: a small table could take all the memory of the
+/// machine. One join may hold as much as the whole engine envelope.
+struct JoinOutput {
+    rows: Vec<ExecRow>,
+    bytes: usize,
+    limit: usize,
+}
+
+impl JoinOutput {
+    fn new(db: &Db) -> Self {
+        Self {
+            rows: Vec::new(),
+            bytes: 0,
+            limit: db.shared_total_memory_bytes(),
+        }
+    }
+
+    fn push(&mut self, row: ExecRow) -> Result<()> {
+        // One probe row can match a whole table, so the deadline is honoured
+        // here as well and not only between probe rows.
+        if self.rows.len().is_multiple_of(CONTROL_CHECK_ROWS) {
+            crate::query_control::check_current()?;
+        }
+        self.bytes = self.bytes.saturating_add(exec_row_heap_bytes(&row));
+        if self.bytes > self.limit {
+            return Err(Error::MemoryLimit(format!(
+                "the JOIN produces more than {} bytes of intermediate rows; make the ON condition \
+                 or the WHERE clause more selective, or raise total_memory_bytes",
+                self.limit
+            )));
+        }
+        self.rows.push(row);
+        Ok(())
+    }
+}
+
+/// How often loops over rows already in memory look at the deadline.
+const CONTROL_CHECK_ROWS: usize = 256;
+
 const GRACE_JOIN_PARTITIONS: usize = 16;
 const GRACE_JOIN_MAX_DEPTH: usize = 4;
 
@@ -4557,12 +4632,12 @@ struct GraceHashJoin<'a> {
     db: &'a Db,
     budget: usize,
     spill_dir: PathBuf,
-    files: SpillFiles,
+    files: SpillFiles<'a>,
     new_ti: usize,
     existing: (usize, String),
     new_col: &'a str,
     kind: JoinKind,
-    out: Vec<ExecRow>,
+    out: JoinOutput,
 }
 
 impl<'a> GraceHashJoin<'a> {
@@ -4580,12 +4655,12 @@ impl<'a> GraceHashJoin<'a> {
             spill_dir: memory
                 .spill_directory
                 .unwrap_or_else(|| std::env::temp_dir().join("elitesql-query-spill")),
-            files: SpillFiles(Vec::new()),
+            files: SpillFiles::new(db),
             new_ti,
             existing,
             new_col,
             kind,
-            out: Vec::new(),
+            out: JoinOutput::new(db),
         }
     }
 
@@ -4603,16 +4678,18 @@ impl<'a> GraceHashJoin<'a> {
             self.db.record_query_buffer(exec_row_heap_bytes(&row));
             let key = join_key(&col_value(&row, self.existing.0, &self.existing.1));
             let partition = grace_partition(key.as_deref(), 0);
-            left_bytes[partition] +=
-                write_spill_exec_row(&mut partitions.left_files[partition], &row)?;
+            let written = write_spill_exec_row(&mut partitions.left_files[partition], &row)?;
+            left_bytes[partition] += written;
+            self.files.charge(written)?;
         }
         let mut right_bytes = vec![0u64; GRACE_JOIN_PARTITIONS];
         visit_table_records(self.db, new_table, self.new_ti, pushdown, None, |record| {
             self.db.record_query_buffer(record_heap_bytes(&record));
             let key = record.get(self.new_col).and_then(join_key);
             let partition = grace_partition(key.as_deref(), 0);
-            right_bytes[partition] +=
-                write_spill_record(&mut partitions.right_files[partition], &record)?;
+            let written = write_spill_record(&mut partitions.right_files[partition], &record)?;
+            right_bytes[partition] += written;
+            self.files.charge(written)?;
             Ok(())
         })?;
         drop(partitions.left_files);
@@ -4628,7 +4705,7 @@ impl<'a> GraceHashJoin<'a> {
                 bytes,
             )?;
         }
-        Ok(self.out)
+        Ok(self.out.rows)
     }
 
     fn new_partition_set(&mut self, tag: &str) -> Result<JoinPartitionSet> {
@@ -4646,8 +4723,8 @@ impl<'a> GraceHashJoin<'a> {
                 .join(format!("hash-{id}-{tag}-r-{partition:02}.run"));
             left_files.push(File::create(&left)?);
             right_files.push(File::create(&right)?);
-            self.files.0.push(left.clone());
-            self.files.0.push(right.clone());
+            self.files.paths.push(left.clone());
+            self.files.paths.push(right.clone());
             left_paths.push(left);
             right_paths.push(right);
         }
@@ -4722,16 +4799,18 @@ impl<'a> GraceHashJoin<'a> {
         while let Some(row) = reader.next_exec_row()? {
             let key = join_key(&col_value(&row, self.existing.0, &self.existing.1));
             let partition = grace_partition(key.as_deref(), depth as u64);
-            left_sizes[partition] +=
-                write_spill_exec_row(&mut partitions.left_files[partition], &row)?;
+            let written = write_spill_exec_row(&mut partitions.left_files[partition], &row)?;
+            left_sizes[partition] += written;
+            self.files.charge(written)?;
         }
         let mut right_sizes = vec![0u64; GRACE_JOIN_PARTITIONS];
         let mut reader = SpillFrameReader::open(right_path)?;
         while let Some(record) = reader.next_record()? {
             let key = record.get(self.new_col).and_then(join_key);
             let partition = grace_partition(key.as_deref(), depth as u64);
-            right_sizes[partition] +=
-                write_spill_record(&mut partitions.right_files[partition], &record)?;
+            let written = write_spill_record(&mut partitions.right_files[partition], &record)?;
+            right_sizes[partition] += written;
+            self.files.charge(written)?;
         }
         drop(partitions.left_files);
         drop(partitions.right_files);
@@ -4766,11 +4845,11 @@ impl<'a> GraceHashJoin<'a> {
                             &row,
                             self.new_ti,
                             Some(right_rows[index].clone()),
-                        ));
+                        ))?;
                     }
                 }
                 _ if self.kind == JoinKind::Left => {
-                    self.out.push(widen_join_row(&row, self.new_ti, None));
+                    self.out.push(widen_join_row(&row, self.new_ti, None))?;
                 }
                 _ => {}
             }
@@ -4778,7 +4857,7 @@ impl<'a> GraceHashJoin<'a> {
         if self.kind == JoinKind::Right {
             for (index, record) in right_rows.into_iter().enumerate() {
                 if !matched_right[index] {
-                    self.out.push(unmatched_right_row(self.new_ti, record));
+                    self.out.push(unmatched_right_row(self.new_ti, record))?;
                 }
             }
         }
@@ -4796,7 +4875,7 @@ impl<'a> GraceHashJoin<'a> {
         let matched_path = self
             .spill_dir
             .join(format!("hash-{}-matched.run", Ulid::new()));
-        self.files.0.push(matched_path.clone());
+        self.files.paths.push(matched_path.clone());
         let matched_left = File::options()
             .read(true)
             .write(true)
@@ -4850,7 +4929,7 @@ impl<'a> GraceHashJoin<'a> {
                             &row,
                             self.new_ti,
                             Some(chunk[index].clone()),
-                        ));
+                        ))?;
                     }
                 }
                 ordinal += 1;
@@ -4858,7 +4937,7 @@ impl<'a> GraceHashJoin<'a> {
             if self.kind == JoinKind::Right {
                 for (index, record) in chunk.into_iter().enumerate() {
                     if !matched_right[index] {
-                        self.out.push(unmatched_right_row(self.new_ti, record));
+                        self.out.push(unmatched_right_row(self.new_ti, record))?;
                     }
                 }
             }
@@ -4874,7 +4953,7 @@ impl<'a> GraceHashJoin<'a> {
                 crate::query_control::check_current()?;
                 matched_left.read_exact_at(&mut matched, ordinal)?;
                 if matched[0] == 0 {
-                    self.out.push(widen_join_row(&row, self.new_ti, None));
+                    self.out.push(widen_join_row(&row, self.new_ti, None))?;
                 }
                 ordinal += 1;
             }
@@ -4927,7 +5006,7 @@ fn exec_join(
     kind: JoinKind,
     pushdown: &[RExpr],
 ) -> Result<Vec<ExecRow>> {
-    let mut out: Vec<ExecRow> = Vec::new();
+    let mut out = JoinOutput::new(db);
 
     let use_index_loop = join_uses_index_loop(kind, new_table, new_col);
 
@@ -4964,15 +5043,15 @@ fn exec_join(
                         row,
                         new_ti,
                         candidate.into_iter().nth(new_ti).flatten(),
-                    ));
+                    ))?;
                     emitted = true;
                 }
             }
             if !emitted && kind == JoinKind::Left {
-                out.push(widen_join_row(row, new_ti, None));
+                out.push(widen_join_row(row, new_ti, None))?;
             }
         }
-        return Ok(out);
+        return Ok(out.rows);
     }
 
     GraceHashJoin::new(db, new_ti, existing, new_col, kind).execute(left_rows, new_table, pushdown)

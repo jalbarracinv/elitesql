@@ -11,6 +11,9 @@ use std::path::PathBuf;
 
 use elitesql_core::{check, Db, DbOptions, Durability, Error, QueryOutput, Value};
 
+/// The tests fill the same small file system: one at a time.
+static DISK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn count(db: &Db) -> i64 {
     match db.query("SELECT count(*) FROM t").unwrap() {
         QueryOutput::Rows { rows, .. } => match rows[0][0] {
@@ -26,12 +29,15 @@ fn a_full_disk_degrades_and_recovers() {
     let Ok(root) = std::env::var("ELITESQL_ENOSPC_DIR") else {
         return;
     };
+    let _disk = DISK.lock().unwrap_or_else(|poison| poison.into_inner());
     let root = PathBuf::from(root);
     let path = root.join("full.esql");
     let ballast = root.join("ballast");
     let options = DbOptions {
         durability: Durability::Safe,
         memtable_max_bytes: 1024 * 1024,
+        // This test is about running out for real, past any reserve.
+        min_free_bytes: Some(0),
         ..DbOptions::default()
     };
     // Space set aside now and freed at the end, as an operator would.
@@ -80,6 +86,39 @@ fn a_full_disk_degrades_and_recovers() {
         .unwrap();
     drop(db);
     assert!(check(&path).unwrap().is_ok());
+}
+
+/// The default reserve stops a filling database before the disk does: no
+/// fence, no reopen, and deleting rows is enough to go on.
+#[test]
+fn the_default_reserve_stops_before_the_disk_is_full() {
+    let Ok(root) = std::env::var("ELITESQL_ENOSPC_DIR") else {
+        return;
+    };
+    let _disk = DISK.lock().unwrap_or_else(|poison| poison.into_inner());
+    let path = PathBuf::from(root).join("reserve.esql");
+    let db = Db::create_with(
+        &path,
+        DbOptions {
+            memtable_max_bytes: 1024 * 1024,
+            ..DbOptions::default()
+        },
+    )
+    .unwrap();
+    db.query("CREATE TABLE t (body text)").unwrap();
+    let body = "z".repeat(4096);
+    let failure = (0..1_000_000)
+        .find_map(|_| {
+            db.query(&format!("INSERT INTO t (body) VALUES ('{body}')"))
+                .err()
+        })
+        .expect("the reserve never applied");
+    assert!(matches!(failure, Error::DiskFull(_)), "{failure:?}");
+    assert!(db.write_fence().is_none());
+    assert!(count(&db) > 0);
+    db.query("DELETE FROM t").unwrap();
+    drop(db);
+    std::fs::remove_dir_all(&path).unwrap();
 }
 
 fn fs_free(path: &std::path::Path) -> u64 {

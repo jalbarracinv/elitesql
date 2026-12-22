@@ -142,6 +142,7 @@ pub(super) fn commit_staged(
     {
         return Ok(shared.state.read().unwrap().committed_version);
     }
+    ensure_free_space(shared, &staged_tables)?;
     let _active_state_writer = ActiveStateWriter::enter(shared);
     let prepared = prepare_commit(shared, snap_version, staged_tables);
     let prepared = prepared?;
@@ -2035,9 +2036,56 @@ pub(super) fn final_record(
     }
 }
 
-pub(super) fn final_ids_matching(
+/// Row ids by index key.
+type IdsByValue<'a> = HashMap<Vec<u8>, Vec<&'a str>>;
+
+/// The staged rows of a commit by table, column and value, built on first
+/// use. Looking through every staged change once per row validated made a
+/// bulk change quadratic, with the commit lock held.
+#[derive(Default)]
+struct StagedByValue<'a> {
+    columns: HashMap<(String, String), IdsByValue<'a>>,
+}
+
+impl<'a> StagedByValue<'a> {
+    /// Ids of the staged rows of `table` whose `column` is `value`.
+    fn ids(
+        &mut self,
+        staged: &[&'a PreparedTable],
+        table: &str,
+        column: &str,
+        value: &Value,
+    ) -> &[&'a str] {
+        self.columns
+            .entry((table.to_owned(), column.to_owned()))
+            .or_insert_with(|| {
+                let mut ids = IdsByValue::new();
+                for change in staged
+                    .iter()
+                    .filter(|candidate| candidate.name == table)
+                    .flat_map(|candidate| &candidate.changes)
+                {
+                    let staged_value = change
+                        .operation
+                        .as_ref()
+                        .and_then(|record| record.get(column));
+                    if let Some(staged_value) = staged_value {
+                        ids.entry(index_key(staged_value))
+                            .or_default()
+                            .push(&change.id);
+                    }
+                }
+                ids
+            })
+            .get(&index_key(value))
+            .map_or(&[], Vec::as_slice)
+    }
+}
+
+fn final_ids_matching<'a>(
     st: &State,
-    staged: &[&PreparedTable],
+    staged: &[&'a PreparedTable],
+    by_value: &mut StagedByValue<'a>,
     table: &str,
     column: &str,
     value: &Value,
@@ -2061,9 +2109,12 @@ pub(super) fn final_ids_matching(
             Ok(true)
         })?;
     }
-    if let Some(prepared) = staged.iter().find(|candidate| candidate.name == table) {
-        candidates.extend(prepared.changes.iter().map(|change| change.id.clone()));
-    }
+    candidates.extend(
+        by_value
+            .ids(staged, table, column, value)
+            .iter()
+            .map(|id| (*id).to_owned()),
+    );
     let mut matching = BTreeSet::new();
     for id in candidates {
         if let Some(record) = final_record(st, staged, table, &id)? {
@@ -2085,6 +2136,8 @@ pub(super) fn validate_foreign_keys(st: &State, staged: &[&PreparedTable]) -> Re
         return Ok(());
     }
 
+    let mut by_value = StagedByValue::default();
+
     // Every new final child value must resolve to a parent in the same final
     // view. This permits parent+child insertion in one transaction.
     for table in staged {
@@ -2102,6 +2155,7 @@ pub(super) fn validate_foreign_keys(st: &State, staged: &[&PreparedTable]) -> Re
                 if final_ids_matching(
                     st,
                     staged,
+                    &mut by_value,
                     &foreign_key.referenced_table,
                     &foreign_key.referenced_column,
                     value,
@@ -2167,6 +2221,7 @@ pub(super) fn validate_foreign_keys(st: &State, staged: &[&PreparedTable]) -> Re
                         || !final_ids_matching(
                             st,
                             staged,
+                            &mut by_value,
                             &parent.name,
                             &foreign_key.referenced_column,
                             old_value,
@@ -2178,6 +2233,7 @@ pub(super) fn validate_foreign_keys(st: &State, staged: &[&PreparedTable]) -> Re
                     let children = final_ids_matching(
                         st,
                         staged,
+                        &mut by_value,
                         &child_schema.name,
                         &foreign_key.column,
                         old_value,
