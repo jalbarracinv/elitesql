@@ -257,6 +257,15 @@ Current limits of the server mode, so you can tell what it is not:
   timings (lock wait and hold, validation, WAL append, apply, the wait for the
   state write lock) and query-memory admission counters since the server
   opened the database; load tests diff two snapshots.
+  Its `memory` object tells where the memory is: index deltas, maintenance,
+  vector navigation caches and, with glibc 2.33 or later,
+  `allocator_in_use_bytes` and `allocator_retained_bytes`. Much retained and
+  little in use is memory the engine already freed and the allocator kept.
+- **Allocator arenas.** glibc keeps up to eight malloc arenas per CPU, and each
+  retains the largest response its threads ever built. With a single CPU
+  `serve` caps them at two. With more it leaves the default, because sharing
+  arenas costs throughput: if memory matters more, set `MALLOC_ARENA_MAX`
+  (two per CPU is a reasonable start). An explicit value always wins.
 - **Supervision.** `{"op":"health"}` reports whether the database accepts
   writes (`writable`, and `fenced` with the reason when it does not) and
   `handler_panics`. An internal panic while serving a request closes only that

@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use elitesql_core::{jsonio, Db, DbOptions, Durability, QueryOutput, Value};
 
+mod allocator;
 mod serve;
 
 const USAGE: &str = "\
@@ -505,6 +506,7 @@ fn run_command(args: &mut Vec<String>) -> Result<ExitCode, String> {
                 Some(take::<2>(&args)?[1].clone())
             };
             let db_path = args[1].clone();
+            allocator::limit_arenas();
             let db = open(&db_path, opts, create)?;
             serve::serve(
                 db,

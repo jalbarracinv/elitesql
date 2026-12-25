@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Sidecar: large results leave less memory resident on Linux. Rows are written
+  straight to the response instead of through a JSON tree (the bytes on the
+  wire are the same), and on a single-CPU machine `serve` caps glibc at two
+  malloc arenas (an explicit `MALLOC_ARENA_MAX` wins).
+- Sidecar: `stats` has a `memory` object with index, maintenance and vector
+  memory, and what the allocator has in use and retains.
+
 ## 0.2.0-beta.7 (`0.2.0b7` on PyPI) — 2026-12-21
 
 Token roles, and sidecar hardening against hostile clients. No client change

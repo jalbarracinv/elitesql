@@ -54,6 +54,10 @@ jobs:
           cargo run --release --locked -p elitesql-core --example write_rss -- fill "$dir" 300000
           ELITESQL_MAX_HEAP_MIB=290 \
             cargo run --release --locked -p elitesql-core --example write_rss -- write "$dir" | tee heap.log
+      - name: Resident memory gate for the sidecar
+        run: |
+          cargo test --release --locked -p elitesql-cli --test serve_robustness \
+            large_results_on_many_connections -- --nocapture 2>&1 | tee rss.log
       - name: Flake guard for timing-sensitive suites
         run: |
           for i in $(seq 1 20); do

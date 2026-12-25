@@ -177,6 +177,76 @@ fn health_reports_a_writable_database() {
     assert!(health["result"]["fenced"].is_null(), "{health}");
     let stats = client.call(json!({"op": "stats"}));
     assert_eq!(stats["result"]["writable"], true, "{stats}");
+    let memory = &stats["result"]["memory"];
+    assert!(
+        memory["index_delta_capacity_bytes"].as_u64() > Some(0),
+        "{stats}"
+    );
+    assert!(memory["maintenance_in_use_bytes"].is_u64(), "{stats}");
+}
+
+/// Large results on many connections used to leave their peak in one glibc
+/// arena per thread: 150 to 190 MiB resident for this workload, almost all of
+/// it already freed. The cap is for one CPU, so the server gets only one.
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn large_results_on_many_connections_do_not_stay_resident() {
+    const LIMIT_MIB: u64 = 80;
+    // SAFETY: plain syscalls on a local, zero-initialized CPU set. It applies
+    // to this test's thread and to the server it starts.
+    unsafe {
+        let size = std::mem::size_of::<libc::cpu_set_t>();
+        let mut cpus: libc::cpu_set_t = std::mem::zeroed();
+        assert_eq!(libc::sched_getaffinity(0, size, &mut cpus), 0);
+        let first = (0..libc::CPU_SETSIZE as usize)
+            .find(|cpu| libc::CPU_ISSET(*cpu, &cpus))
+            .unwrap();
+        libc::CPU_ZERO(&mut cpus);
+        libc::CPU_SET(first, &mut cpus);
+        assert_eq!(libc::sched_setaffinity(0, size, &cpus), 0);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let server = Server::start(dir.path(), &["--memory-mib", "256"], &[]);
+    let mut client = Client::connect(&server);
+    let sql = |client: &mut Client, sql: &str, params: Value| {
+        let answer = client.call(json!({"op": "query", "sql": sql, "params": params}));
+        assert_eq!(answer["ok"], true, "{answer}");
+        answer
+    };
+    sql(
+        &mut client,
+        "CREATE TABLE seg (n int, body text)",
+        json!([]),
+    );
+    let body = "palabra ".repeat(65);
+    let insert = format!(
+        "INSERT INTO seg (n, body) VALUES {}",
+        vec!["(?, ?)"; 500].join(", ")
+    );
+    for batch in 0..18 {
+        let params: Vec<Value> = (0..500)
+            .flat_map(|i| [json!(batch * 500 + i), json!(body)])
+            .collect();
+        sql(&mut client, &insert, json!(params));
+    }
+    let mut clients: Vec<_> = (0..10).map(|_| Client::connect(&server)).collect();
+    for _ in 0..3 {
+        for client in &mut clients {
+            let answer = sql(client, "SELECT n, body FROM seg ORDER BY n", json!([]));
+            assert_eq!(answer["result"]["rows"].as_array().unwrap().len(), 9000);
+        }
+    }
+    let stats = client.call(json!({"op": "stats"}));
+    let status = std::fs::read_to_string(format!("/proc/{}/status", server.child.id())).unwrap();
+    let resident_mib = status
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"))
+        .and_then(|value| value.trim().strip_suffix(" kB"))
+        .and_then(|kib| kib.trim().parse::<u64>().ok())
+        .unwrap()
+        / 1024;
+    println!("{resident_mib} MiB resident; {}", stats["result"]["memory"]);
+    assert!(resident_mib < LIMIT_MIB, "{resident_mib} MiB: {stats}");
 }
 
 #[test]

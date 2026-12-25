@@ -186,6 +186,132 @@ impl Write for ResponseBuffer {
     }
 }
 
+/// Counts the bytes written, keeping none.
+struct ByteCount(usize);
+
+impl Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The result of an operation. Rows stay as engine values until they are
+/// written: as a JSON tree they would be a second copy of the whole result,
+/// several times larger than its text and outside every memory budget.
+enum OpOutput {
+    Json(J),
+    Rows(RowsOutput),
+}
+
+struct RowsOutput {
+    head: RowsHead,
+    rows: Vec<Vec<Value>>,
+    encoding: VectorEncoding,
+}
+
+/// What travels with the rows.
+enum RowsHead {
+    /// `query` and `query_in_txn`.
+    Columns(Vec<String>),
+    /// `query_next`: whether the cursor is exhausted.
+    Done(bool),
+}
+
+impl OpOutput {
+    fn from_query(output: QueryOutput, encoding: VectorEncoding) -> Self {
+        match output {
+            QueryOutput::Rows { columns, rows } => Self::Rows(RowsOutput {
+                head: RowsHead::Columns(columns),
+                rows,
+                encoding,
+            }),
+            other => Self::Json(jsonio::output_to_json_with(&other, encoding)),
+        }
+    }
+}
+
+/// The answer to one request, not yet encoded.
+enum Response {
+    /// The complete envelope.
+    Json(J),
+    Rows {
+        id: Option<J>,
+        output: RowsOutput,
+    },
+}
+
+impl Response {
+    fn into_bytes(self) -> Vec<u8> {
+        match self {
+            Self::Json(response) => bounded_response_bytes(&response),
+            Self::Rows { id, output } => {
+                let mut encoded = ResponseBuffer::new();
+                match write_rows_response(&mut encoded, id.as_ref(), output) {
+                    Ok(()) => encoded.bytes,
+                    Err(error) => {
+                        let overflowed = encoded.overflowed;
+                        drop(encoded);
+                        unencodable_response(id.as_ref(), overflowed, &error)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Same bytes as serializing the envelope as a `serde_json::Value`, whose keys
+/// are sorted. Each row is released as soon as it is written.
+fn write_rows_response(
+    out: &mut impl Write,
+    id: Option<&J>,
+    output: RowsOutput,
+) -> std::io::Result<()> {
+    out.write_all(b"{")?;
+    if let Some(id) = id {
+        out.write_all(b"\"id\":")?;
+        serde_json::to_writer(&mut *out, id)?;
+        out.write_all(b",")?;
+    }
+    out.write_all(b"\"ok\":true,\"result\":{")?;
+    match &output.head {
+        RowsHead::Columns(columns) => {
+            out.write_all(b"\"columns\":")?;
+            serde_json::to_writer(&mut *out, columns)?;
+        }
+        RowsHead::Done(done) => write!(out, "\"done\":{done}")?,
+    }
+    out.write_all(b",\"rows\":[")?;
+    for (i, row) in output.rows.into_iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        write_row(out, &row, output.encoding)?;
+    }
+    out.write_all(b"]}}")
+}
+
+fn write_row(out: &mut impl Write, row: &[Value], encoding: VectorEncoding) -> std::io::Result<()> {
+    out.write_all(b"[")?;
+    for (i, value) in row.iter().enumerate() {
+        if i > 0 {
+            out.write_all(b",")?;
+        }
+        match value {
+            // Most of the bytes of a result: no copy at all.
+            Value::Text(text) => serde_json::to_writer(&mut *out, text)?,
+            value => {
+                serde_json::to_writer(&mut *out, &jsonio::value_to_json_with(value, encoding))?
+            }
+        }
+    }
+    out.write_all(b"]")
+}
+
 pub struct ServeOptions {
     /// Unix socket path to bind, when serving locally.
     pub socket_path: Option<String>,
@@ -1297,9 +1423,9 @@ fn handle_connection_with<S: Stream>(
                             .is_some_and(is_session_op)
                     }) =>
             {
-                expired_response(&line, what)
+                Response::Json(expired_response(&line, what))
             }
-            _ => dispatch_with_txn(
+            _ => respond(
                 &db,
                 &line,
                 &auth,
@@ -1337,7 +1463,7 @@ fn handle_connection_with<S: Stream>(
             }
             write_timeout = Some(Some(idle_timeout));
         }
-        let mut response = bounded_response_bytes(&response);
+        let mut response = response.into_bytes();
         // One write: a separate newline segment would wait for the peer's
         // delayed ACK under Nagle.
         response.push(b'\n');
@@ -1358,25 +1484,24 @@ fn handle_connection_with<S: Stream>(
 fn bounded_response_bytes(response: &J) -> Vec<u8> {
     let mut encoded = ResponseBuffer::new();
     match serde_json::to_writer(&mut encoded, response) {
-        Ok(()) => return encoded.bytes,
-        Err(error) if !encoded.overflowed => {
-            return serde_json::to_vec(&json!({
-                "ok": false,
-                "code": 8,
-                "error": format!("cannot encode response: {error}"),
-            }))
-            .expect("static error response is valid JSON");
-        }
-        Err(_) => {}
+        Ok(()) => encoded.bytes,
+        Err(error) => unencodable_response(response.get("id"), encoded.overflowed, &error),
     }
-    let mut replacement = json!({
-        "ok": false,
-        "code": 8,
-        "error": format!(
-            "response exceeds the {MAX_RESPONSE_BYTES}-byte limit; use query_open/query_next"
-        ),
-    });
-    if let (Some(id), Some(object)) = (response.get("id"), replacement.as_object_mut()) {
+}
+
+/// What the client gets instead of a response that could not be written.
+fn unencodable_response(
+    id: Option<&J>,
+    overflowed: bool,
+    error: &dyn std::fmt::Display,
+) -> Vec<u8> {
+    let message = if overflowed {
+        format!("response exceeds the {MAX_RESPONSE_BYTES}-byte limit; use query_open/query_next")
+    } else {
+        format!("cannot encode response: {error}")
+    };
+    let mut replacement = json!({"ok": false, "code": 8, "error": message});
+    if let (Some(id), Some(object)) = (id, replacement.as_object_mut()) {
         object.insert("id".into(), id.clone());
     }
     serde_json::to_vec(&replacement).expect("static error response is valid JSON")
@@ -1449,10 +1574,9 @@ fn sidecar_cursor_next(
             .or_else(|| active.cursor.next());
         match next {
             Some(Ok(row)) => {
-                let encoded = rows_to_json(std::slice::from_ref(&row), active.encoding);
-                let row_bytes = serde_json::to_vec(&encoded[0])
-                    .expect("JSON values serialize")
-                    .len();
+                let mut size = ByteCount(0);
+                write_row(&mut size, &row, active.encoding).expect("JSON values serialize");
+                let row_bytes = size.0;
                 let next_bytes = bytes
                     .saturating_add(row_bytes)
                     .saturating_add(usize::from(!rows.is_empty()));
@@ -1472,6 +1596,7 @@ fn sidecar_cursor_next(
     }
 }
 
+#[cfg(test)]
 fn rows_to_json(rows: &[Vec<Value>], encoding: VectorEncoding) -> Vec<Vec<J>> {
     rows.iter()
         .map(|row| {
@@ -1649,6 +1774,8 @@ struct AuthState<'a> {
     failures: &'a mut u32,
 }
 
+/// [`respond`], decoded from the bytes a client would receive.
+#[cfg(test)]
 fn dispatch_with_txn<'db>(
     db: &'db Db,
     line: &str,
@@ -1658,9 +1785,26 @@ fn dispatch_with_txn<'db>(
     cursor: &mut Option<SidecarCursor<'db>>,
     settings: OpSettings<'_>,
 ) -> J {
+    let response = respond(db, line, auth, state, txn, cursor, settings);
+    serde_json::from_slice(&response.into_bytes()).expect("a response is valid JSON")
+}
+
+fn respond<'db>(
+    db: &'db Db,
+    line: &str,
+    auth: &Auth,
+    state: &mut AuthState<'_>,
+    txn: &mut Option<Txn>,
+    cursor: &mut Option<SidecarCursor<'db>>,
+    settings: OpSettings<'_>,
+) -> Response {
     let request: J = match serde_json::from_str(line) {
         Ok(j) => j,
-        Err(e) => return json!({"ok": false, "code": 8, "error": format!("bad request json: {e}")}),
+        Err(e) => {
+            return Response::Json(
+                json!({"ok": false, "code": 8, "error": format!("bad request json: {e}")}),
+            )
+        }
     };
     let id = request.get("id").cloned();
     let op = request
@@ -1673,7 +1817,7 @@ fn dispatch_with_txn<'db>(
         if let (Some(id), Some(object)) = (id.clone(), response.as_object_mut()) {
             object.insert("id".into(), id);
         }
-        response
+        Response::Json(response)
     };
     let auth_response = |ok: bool, message: &str| {
         let mut response = if ok {
@@ -1684,7 +1828,7 @@ fn dispatch_with_txn<'db>(
         if let (Some(id), Some(obj)) = (id.clone(), response.as_object_mut()) {
             obj.insert("id".into(), id);
         }
-        response
+        Response::Json(response)
     };
 
     if op == "auth" {
@@ -1768,7 +1912,7 @@ fn handle_request<'db>(
     txn: &mut Option<Txn>,
     cursor: &mut Option<SidecarCursor<'db>>,
     settings: OpSettings<'_>,
-) -> J {
+) -> Response {
     let op = request
         .get("op")
         .and_then(|o| o.as_str())
@@ -1793,7 +1937,7 @@ fn handle_request<'db>(
         if let (Some(id), Some(object)) = (id, response.as_object_mut()) {
             object.insert("id".into(), id);
         }
-        return response;
+        return Response::Json(response);
     }
     let _heavy = match settings.heavy_maintenance {
         Some(gate) if matches!(op, "compact" | "backup") => match gate.try_lock() {
@@ -1808,216 +1952,234 @@ fn handle_request<'db>(
                 if let Some(id) = id {
                     response["id"] = id;
                 }
-                return response;
+                return Response::Json(response);
             }
         },
         _ => None,
     };
-    let mut execute = || match op {
-        "ping" => Ok(json!("pong")),
-        // For supervisors: `ping` only proves the process answers. A fenced
-        // database still answers reads but refuses every write until reopen.
-        "health" => {
-            let fence = db.write_fence();
-            Ok(json!({
-                "writable": fence.is_none(),
-                "fenced": fence,
-                "last_maintenance_error": db.last_maintenance_error(),
-                "handler_panics": HANDLER_PANICS.load(Ordering::Acquire),
-                "version": env!("CARGO_PKG_VERSION"),
-            }))
-        }
-        #[cfg(feature = "fault-injection")]
-        "__test_panic" => panic!("injected sidecar handler panic"),
-        // Engine counters since open: commit-phase timings (microseconds) and
-        // query-memory admission, for load tests and operators.
-        "stats" => Ok(stats_json(db)),
-        "query" if txn.is_some() => Err(Error::InvalidArgument(
-            "an explicit transaction is active; use query_in_txn or commit/rollback".into(),
-        )),
-        "query" => match request.get("sql").and_then(|s| s.as_str()) {
-            Some(sql) => VectorEncoding::from_request(&request).and_then(|encoding| {
-                sidecar_query(db, sql, request.get("params"))
-                    .map(|out| jsonio::output_to_json_with(&out, encoding))
-            }),
-            None => Err(elitesql_core::Error::InvalidArgument(
-                "missing 'sql'".into(),
+    let mut execute = || {
+        let value: Result<J, Error> = match op {
+            "ping" => Ok(json!("pong")),
+            // For supervisors: `ping` only proves the process answers. A fenced
+            // database still answers reads but refuses every write until reopen.
+            "health" => {
+                let fence = db.write_fence();
+                Ok(json!({
+                    "writable": fence.is_none(),
+                    "fenced": fence,
+                    "last_maintenance_error": db.last_maintenance_error(),
+                    "handler_panics": HANDLER_PANICS.load(Ordering::Acquire),
+                    "version": env!("CARGO_PKG_VERSION"),
+                }))
+            }
+            #[cfg(feature = "fault-injection")]
+            "__test_panic" => panic!("injected sidecar handler panic"),
+            // Engine counters since open: commit-phase timings (microseconds) and
+            // query-memory admission, for load tests and operators.
+            "stats" => Ok(stats_json(db)),
+            "query" if txn.is_some() => Err(Error::InvalidArgument(
+                "an explicit transaction is active; use query_in_txn or commit/rollback".into(),
             )),
-        },
-        "query_open" if txn.is_some() => Err(Error::InvalidArgument(
-            "query_open is not available inside an explicit transaction".into(),
-        )),
-        "query_open" if cursor.is_some() => Err(Error::InvalidArgument(
-            "a streaming cursor is already active; close it before opening another".into(),
-        )),
-        "query_open" => (|| {
-            let sql = required_string("sql")?;
-            let encoding = VectorEncoding::from_request(&request)?;
-            let opened = open_query_cursor(db, sql, request.get("params"))?;
-            let columns = opened.columns().to_vec();
-            *cursor = Some(SidecarCursor {
-                cursor: opened,
-                pending: None,
-                encoding,
-            });
-            Ok(json!({"columns": columns}))
-        })(),
-        "query_next" => (|| {
-            let requested = request
-                .get("max_rows")
-                .map(|value| {
-                    value
-                        .as_u64()
-                        .and_then(|value| usize::try_from(value).ok())
-                        .ok_or_else(|| {
-                            Error::InvalidArgument("max_rows must be a positive integer".into())
+            "query" => match request.get("sql").and_then(|s| s.as_str()) {
+                Some(sql) => {
+                    return VectorEncoding::from_request(&request).and_then(|encoding| {
+                        sidecar_query(db, sql, request.get("params"))
+                            .map(|out| OpOutput::from_query(out, encoding))
+                    })
+                }
+                None => Err(elitesql_core::Error::InvalidArgument(
+                    "missing 'sql'".into(),
+                )),
+            },
+            "query_open" if txn.is_some() => Err(Error::InvalidArgument(
+                "query_open is not available inside an explicit transaction".into(),
+            )),
+            "query_open" if cursor.is_some() => Err(Error::InvalidArgument(
+                "a streaming cursor is already active; close it before opening another".into(),
+            )),
+            "query_open" => (|| {
+                let sql = required_string("sql")?;
+                let encoding = VectorEncoding::from_request(&request)?;
+                let opened = open_query_cursor(db, sql, request.get("params"))?;
+                let columns = opened.columns().to_vec();
+                *cursor = Some(SidecarCursor {
+                    cursor: opened,
+                    pending: None,
+                    encoding,
+                });
+                Ok(json!({"columns": columns}))
+            })(),
+            "query_next" => {
+                return (|| {
+                    let requested = request
+                        .get("max_rows")
+                        .map(|value| {
+                            value
+                                .as_u64()
+                                .and_then(|value| usize::try_from(value).ok())
+                                .ok_or_else(|| {
+                                    Error::InvalidArgument(
+                                        "max_rows must be a positive integer".into(),
+                                    )
+                                })
                         })
-                })
-                .transpose()?
-                .unwrap_or(DEFAULT_CURSOR_ROWS);
-            if requested == 0 || requested > MAX_CURSOR_ROWS {
-                return Err(Error::InvalidArgument(format!(
-                    "max_rows must be between 1 and {MAX_CURSOR_ROWS}"
-                )));
+                        .transpose()?
+                        .unwrap_or(DEFAULT_CURSOR_ROWS);
+                    if requested == 0 || requested > MAX_CURSOR_ROWS {
+                        return Err(Error::InvalidArgument(format!(
+                            "max_rows must be between 1 and {MAX_CURSOR_ROWS}"
+                        )));
+                    }
+                    let active = cursor.as_mut().ok_or_else(|| {
+                        Error::InvalidArgument("no active streaming cursor".into())
+                    })?;
+                    let mut envelope = json!({"ok": true, "result": {"rows": [], "done": false}});
+                    if let Some(id) = &id {
+                        envelope
+                            .as_object_mut()
+                            .unwrap()
+                            .insert("id".into(), id.clone());
+                    }
+                    let overhead = serde_json::to_vec(&envelope)
+                        .expect("JSON envelope")
+                        .len()
+                        .saturating_sub(2);
+                    let next = sidecar_cursor_next(
+                        active,
+                        requested,
+                        MAX_RESPONSE_BYTES.saturating_sub(overhead),
+                    );
+                    // A failed cursor is over, and must say so: kept, it would answer
+                    // the next request with "done", as if its rows were complete. Only
+                    // a row too large for the response leaves it usable.
+                    if next.is_err() && active.pending.is_none() {
+                        cursor.take();
+                    }
+                    let (rows, done) = next?;
+                    let active = cursor.as_mut().expect("the cursor is still open");
+                    let encoding = active.encoding;
+                    if done {
+                        cursor.take();
+                    }
+                    Ok(OpOutput::Rows(RowsOutput {
+                        head: RowsHead::Done(done),
+                        rows,
+                        encoding,
+                    }))
+                })();
             }
-            let active = cursor
-                .as_mut()
-                .ok_or_else(|| Error::InvalidArgument("no active streaming cursor".into()))?;
-            let mut envelope = json!({"ok": true, "result": {"rows": [], "done": false}});
-            if let Some(id) = &id {
-                envelope
-                    .as_object_mut()
-                    .unwrap()
-                    .insert("id".into(), id.clone());
+            "query_close" => {
+                let existed = cursor.take().is_some();
+                Ok(json!(existed))
             }
-            let overhead = serde_json::to_vec(&envelope)
-                .expect("JSON envelope")
-                .len()
-                .saturating_sub(2);
-            let next = sidecar_cursor_next(
-                active,
-                requested,
-                MAX_RESPONSE_BYTES.saturating_sub(overhead),
-            );
-            // A failed cursor is over, and must say so: kept, it would answer
-            // the next request with "done", as if its rows were complete. Only
-            // a row too large for the response leaves it usable.
-            if next.is_err() && active.pending.is_none() {
-                cursor.take();
+            "search_vector" => jsonio::search_vector_json(db, &request),
+            "create_vector_index" => jsonio::create_vector_index_json(db, &request),
+            "search_text" => jsonio::search_text_json(db, &request),
+            "create_text_index" => jsonio::create_text_index_json(db, &request),
+            "search_hybrid" => jsonio::search_hybrid_json(db, &request),
+            "begin" => {
+                if cursor.is_some() {
+                    Err(Error::InvalidArgument(
+                        "close the active streaming cursor before beginning a transaction".into(),
+                    ))
+                } else if txn.is_some() {
+                    Err(Error::InvalidArgument(
+                        "a transaction is already active on this connection".into(),
+                    ))
+                } else {
+                    *txn = Some(db.begin());
+                    Ok(json!(true))
+                }
             }
-            let (rows, done) = next?;
-            let active = cursor.as_mut().expect("the cursor is still open");
-            let encoding = active.encoding;
-            if done {
-                cursor.take();
-            }
-            Ok(json!({"rows": rows_to_json(&rows, encoding), "done": done}))
-        })(),
-        "query_close" => {
-            let existed = cursor.take().is_some();
-            Ok(json!(existed))
-        }
-        "search_vector" => jsonio::search_vector_json(db, &request),
-        "create_vector_index" => jsonio::create_vector_index_json(db, &request),
-        "search_text" => jsonio::search_text_json(db, &request),
-        "create_text_index" => jsonio::create_text_index_json(db, &request),
-        "search_hybrid" => jsonio::search_hybrid_json(db, &request),
-        "begin" => {
-            if cursor.is_some() {
-                Err(Error::InvalidArgument(
-                    "close the active streaming cursor before beginning a transaction".into(),
-                ))
-            } else if txn.is_some() {
-                Err(Error::InvalidArgument(
-                    "a transaction is already active on this connection".into(),
-                ))
-            } else {
-                *txn = Some(db.begin());
-                Ok(json!(true))
-            }
-        }
-        "query_in_txn" => (|| {
-            let sql = required_string("sql")?;
-            let encoding = VectorEncoding::from_request(&request)?;
-            let transaction = txn
-                .as_mut()
-                .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?;
-            let output = jsonio::query_txn_with_params_json_bounded(
-                transaction,
-                sql,
-                request.get("params"),
-                MAX_BUFFERED_ROWS + 1,
-            )?;
-            if matches!(&output, QueryOutput::Rows { rows, .. } if rows.len() > MAX_BUFFERED_ROWS) {
-                return Err(Error::MemoryLimit(format!(
+            "query_in_txn" => {
+                return (|| {
+                    let sql = required_string("sql")?;
+                    let encoding = VectorEncoding::from_request(&request)?;
+                    let transaction = txn
+                        .as_mut()
+                        .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?;
+                    let output = jsonio::query_txn_with_params_json_bounded(
+                        transaction,
+                        sql,
+                        request.get("params"),
+                        MAX_BUFFERED_ROWS + 1,
+                    )?;
+                    if matches!(&output, QueryOutput::Rows { rows, .. } if rows.len() > MAX_BUFFERED_ROWS)
+                    {
+                        return Err(Error::MemoryLimit(format!(
                     "buffered transaction query exceeds {MAX_BUFFERED_ROWS} rows; add LIMIT"
                 )));
+                    }
+                    Ok(OpOutput::from_query(output, encoding))
+                })()
             }
-            Ok(jsonio::output_to_json_with(&output, encoding))
-        })(),
-        "txn_insert" => (|| {
-            let table = required_string("table")?;
-            let record = request
-                .get("record")
-                .ok_or_else(|| Error::InvalidArgument("missing 'record'".into()))?;
-            let transaction = txn
-                .as_mut()
-                .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?;
-            let id = transaction.insert(table, jsonio::json_to_record(record)?)?;
-            let inserted = transaction
-                .get(table, &id)?
-                .expect("staged insert is visible in its transaction");
-            let encoding = VectorEncoding::from_request(&request)?;
-            Ok(json!({"id": id, "record": jsonio::record_to_json_with(&inserted, encoding)}))
-        })(),
-        "txn_get" => (|| {
-            let transaction = txn
-                .as_mut()
-                .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?;
-            let encoding = VectorEncoding::from_request(&request)?;
-            let record = transaction.get(required_string("table")?, required_string("id")?)?;
-            Ok(json!({"record": record.as_ref().map(|r| jsonio::record_to_json_with(r, encoding))}))
-        })(),
-        "txn_update" => (|| {
-            let patch = request
-                .get("patch")
-                .ok_or_else(|| Error::InvalidArgument("missing 'patch'".into()))?;
-            txn.as_mut()
-                .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?
-                .update(
-                    required_string("table")?,
-                    required_string("id")?,
-                    jsonio::json_to_record(patch)?,
-                )?;
-            Ok(json!(true))
-        })(),
-        "txn_delete" => (|| {
-            let deleted = txn
-                .as_mut()
-                .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?
-                .delete(required_string("table")?, required_string("id")?)?;
-            Ok(json!(deleted))
-        })(),
-        "commit" => match txn.take() {
-            Some(transaction) => transaction.commit().map(|version| json!(version)),
-            None => Err(Error::InvalidArgument("no active transaction".into())),
-        },
-        "rollback" => match txn.take() {
-            Some(transaction) => {
-                transaction.rollback();
+            "txn_insert" => (|| {
+                let table = required_string("table")?;
+                let record = request
+                    .get("record")
+                    .ok_or_else(|| Error::InvalidArgument("missing 'record'".into()))?;
+                let transaction = txn
+                    .as_mut()
+                    .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?;
+                let id = transaction.insert(table, jsonio::json_to_record(record)?)?;
+                let inserted = transaction
+                    .get(table, &id)?
+                    .expect("staged insert is visible in its transaction");
+                let encoding = VectorEncoding::from_request(&request)?;
+                Ok(json!({"id": id, "record": jsonio::record_to_json_with(&inserted, encoding)}))
+            })(),
+            "txn_get" => (|| {
+                let transaction = txn
+                    .as_mut()
+                    .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?;
+                let encoding = VectorEncoding::from_request(&request)?;
+                let record = transaction.get(required_string("table")?, required_string("id")?)?;
+                Ok(
+                    json!({"record": record.as_ref().map(|r| jsonio::record_to_json_with(r, encoding))}),
+                )
+            })(),
+            "txn_update" => (|| {
+                let patch = request
+                    .get("patch")
+                    .ok_or_else(|| Error::InvalidArgument("missing 'patch'".into()))?;
+                txn.as_mut()
+                    .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?
+                    .update(
+                        required_string("table")?,
+                        required_string("id")?,
+                        jsonio::json_to_record(patch)?,
+                    )?;
                 Ok(json!(true))
-            }
-            None => Err(Error::InvalidArgument("no active transaction".into())),
-        },
-        "checkpoint" => db.checkpoint().map(|()| json!(true)),
-        "compact" => db.compact().map(|()| json!(true)),
-        "backup" if txn.is_some() || cursor.is_some() => Err(Error::InvalidArgument(
-            "finish the open transaction or cursor before a backup".into(),
-        )),
-        "backup" => sidecar_backup(db, &request, settings),
-        other => Err(elitesql_core::Error::InvalidArgument(format!(
-            "unknown op '{other}'"
-        ))),
+            })(),
+            "txn_delete" => (|| {
+                let deleted = txn
+                    .as_mut()
+                    .ok_or_else(|| Error::InvalidArgument("no active transaction".into()))?
+                    .delete(required_string("table")?, required_string("id")?)?;
+                Ok(json!(deleted))
+            })(),
+            "commit" => match txn.take() {
+                Some(transaction) => transaction.commit().map(|version| json!(version)),
+                None => Err(Error::InvalidArgument("no active transaction".into())),
+            },
+            "rollback" => match txn.take() {
+                Some(transaction) => {
+                    transaction.rollback();
+                    Ok(json!(true))
+                }
+                None => Err(Error::InvalidArgument("no active transaction".into())),
+            },
+            "checkpoint" => db.checkpoint().map(|()| json!(true)),
+            "compact" => db.compact().map(|()| json!(true)),
+            "backup" if txn.is_some() || cursor.is_some() => Err(Error::InvalidArgument(
+                "finish the open transaction or cursor before a backup".into(),
+            )),
+            "backup" => sidecar_backup(db, &request, settings),
+            other => Err(elitesql_core::Error::InvalidArgument(format!(
+                "unknown op '{other}'"
+            ))),
+        };
+        value.map(OpOutput::Json)
     };
     let result =
         statement_control(op, &request, settings.max_statement_timeout).and_then(|control| {
@@ -2027,13 +2189,14 @@ fn handle_request<'db>(
             }
         });
     let mut response = match result {
-        Ok(value) => json!({"ok": true, "result": value}),
+        Ok(OpOutput::Json(value)) => json!({"ok": true, "result": value}),
+        Ok(OpOutput::Rows(output)) => return Response::Rows { id, output },
         Err(e) => json!({"ok": false, "code": e.code(), "error": e.to_string()}),
     };
     if let (Some(id), Some(obj)) = (id, response.as_object_mut()) {
         obj.insert("id".into(), id);
     }
-    response
+    Response::Json(response)
 }
 
 /// Longest backup name accepted, well under every filesystem's limit even
@@ -2116,6 +2279,23 @@ fn sidecar_backup(db: &Db, request: &J, settings: OpSettings<'_>) -> Result<J, E
 fn stats_json(db: &Db) -> J {
     let m = db.maintenance_stats();
     let q = db.global_memory_stats();
+    let heap = crate::allocator::heap_bytes();
+    // Where the memory is. The pools are the engine's own estimates; the
+    // allocator figures cover the whole process, responses included, and are
+    // null where they cannot be asked. Much retained and little in use is
+    // memory the engine already freed.
+    let memory = json!({
+        "query_capacity_bytes": q.query_capacity_bytes,
+        "index_delta_bytes": q.index_delta_bytes,
+        "index_delta_peak_bytes": q.index_delta_peak_bytes,
+        "index_delta_capacity_bytes": q.index_delta_capacity_bytes,
+        "maintenance_in_use_bytes": q.maintenance_in_use_bytes,
+        "maintenance_peak_bytes": q.maintenance_peak_bytes,
+        "maintenance_capacity_bytes": q.maintenance_capacity_bytes,
+        "vector_run_metadata_bytes": m.vector_run_metadata_bytes,
+        "allocator_in_use_bytes": heap.map(|(in_use, _)| in_use),
+        "allocator_retained_bytes": heap.map(|(_, retained)| retained),
+    });
     let us = |d: std::time::Duration| d.as_micros() as u64;
     let fence = db.write_fence();
     json!({
@@ -2152,6 +2332,7 @@ fn stats_json(db: &Db) -> J {
         "query_in_use_bytes": q.query_in_use_bytes,
         "query_peak_bytes": q.query_peak_bytes,
         "query_waits": q.query_waits,
+        "memory": memory,
     })
 }
 
@@ -2526,6 +2707,84 @@ mod tests {
             cursor.is_none(),
             "exhaustion must release the server cursor"
         );
+    }
+
+    #[test]
+    fn rows_are_written_with_the_same_bytes_as_a_json_tree() {
+        let rows = vec![
+            vec![
+                Value::Null,
+                Value::Bool(true),
+                Value::Int64(-7),
+                Value::Int64(i64::MAX),
+                Value::Float64(1.0),
+                Value::Float64(f64::NAN),
+            ],
+            vec![
+                Value::Text("ñ \"quoted\" \\ \n \u{1} 😀".into()),
+                Value::Blob(vec![0, 255]),
+                Value::Timestamp(1_766_000_000_000_000),
+                Value::Json(json!({"b": [1, null], "a": 9_007_199_254_740_993_i64})),
+                Value::Json(json!({"b": 1, "a": "x"})),
+                Value::Vector(vec![0.1, -2.5]),
+            ],
+            vec![],
+        ];
+        for encoding in [
+            VectorEncoding::List,
+            VectorEncoding::F32,
+            VectorEncoding::F16,
+        ] {
+            for rows in [rows.clone(), Vec::new()] {
+                for id in [None, Some(json!("a\"b")), Some(J::Null)] {
+                    let cells = rows_to_json(&rows, encoding);
+                    let columns = vec!["n".to_owned(), "a \"b\"".to_owned()];
+                    for (head, mut tree) in [
+                        (
+                            RowsHead::Columns(columns.clone()),
+                            json!({"ok": true, "result": {"columns": columns, "rows": cells}}),
+                        ),
+                        (
+                            RowsHead::Done(false),
+                            json!({"ok": true, "result": {"rows": cells, "done": false}}),
+                        ),
+                    ] {
+                        if let Some(id) = &id {
+                            tree["id"] = id.clone();
+                        }
+                        let response = Response::Rows {
+                            id: id.clone(),
+                            output: RowsOutput {
+                                head,
+                                rows: rows.clone(),
+                                encoding,
+                            },
+                        };
+                        assert_eq!(
+                            String::from_utf8(response.into_bytes()).unwrap(),
+                            tree.to_string()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_rows_are_replaced_by_an_error_with_the_request_id() {
+        let response = Response::Rows {
+            id: Some(json!(42)),
+            output: RowsOutput {
+                head: RowsHead::Columns(vec!["body".into()]),
+                rows: vec![vec![Value::Text("x".repeat(MAX_RESPONSE_BYTES / 2))]; 3],
+                encoding: VectorEncoding::List,
+            },
+        };
+        let decoded: J = serde_json::from_slice(&response.into_bytes()).unwrap();
+        assert_eq!(decoded["ok"], false);
+        assert_eq!(decoded["code"], 8);
+        assert_eq!(decoded["id"], 42);
+        assert!(decoded["error"].as_str().unwrap().contains("query_open"));
     }
 
     #[test]
