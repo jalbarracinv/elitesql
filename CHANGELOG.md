@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.2.0-beta.8 (`0.2.0b8` on PyPI) — 2026-12-25
+
+Less memory held by the sidecar on Linux. No client change is needed.
 
 - Sidecar: large results leave less memory resident on Linux. Rows are written
   straight to the response instead of through a JSON tree (the bytes on the
