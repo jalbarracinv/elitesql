@@ -431,9 +431,7 @@ pub fn output_to_json_string(out: &QueryOutput) -> String {
                 Value::Null => text.extend_from_slice(b"null"),
                 Value::Bool(true) => text.extend_from_slice(b"true"),
                 Value::Bool(false) => text.extend_from_slice(b"false"),
-                Value::Int64(n)
-                    if (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(n) =>
-                {
+                Value::Int64(n) if (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(n) => {
                     let _ = write!(text, "{n}");
                 }
                 Value::Text(s) => push_json_str(&mut text, s),
@@ -1213,13 +1211,17 @@ mod output_text_tests {
             Value::Float64(f64::INFINITY),
             Value::Text(String::new()),
             Value::Text("plain".into()),
-            Value::Text("quote \" slash \\ newline \n tab \t nul \u{0} bell \u{7} é 漢 🎉 $t".into()),
+            Value::Text(
+                "quote \" slash \\ newline \n tab \t nul \u{0} bell \u{7} é 漢 🎉 $t".into(),
+            ),
             Value::Blob(vec![0, 1, 254, 255]),
             Value::Timestamp(1_700_000_000_123_456),
             Value::Date(19_000),
             Value::Time(3_600_000_001),
             Value::Vector(vec![0.5, -1.25]),
-            Value::Json(serde_json::json!({"a": [1, 2, {"b": null}], "big": 18446744073709551615u64})),
+            Value::Json(
+                serde_json::json!({"a": [1, 2, {"b": null}], "big": 18446744073709551615u64}),
+            ),
         ];
         let columns = vec!["id".to_string(), "we\"ird\\col".to_string()];
         for rows in [
@@ -1231,14 +1233,22 @@ mod output_text_tests {
                 columns: columns.clone(),
                 rows,
             };
-            assert_eq!(output_to_json_string(&out), output_to_json(&out).to_string());
+            assert_eq!(
+                output_to_json_string(&out),
+                output_to_json(&out).to_string()
+            );
         }
         for out in [
             QueryOutput::Affected(3),
             QueryOutput::None,
-            QueryOutput::Inserted { ids: vec!["x".into()] },
+            QueryOutput::Inserted {
+                ids: vec!["x".into()],
+            },
         ] {
-            assert_eq!(output_to_json_string(&out), output_to_json(&out).to_string());
+            assert_eq!(
+                output_to_json_string(&out),
+                output_to_json(&out).to_string()
+            );
         }
     }
 }

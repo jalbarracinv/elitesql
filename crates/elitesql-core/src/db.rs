@@ -740,7 +740,8 @@ impl VersionList {
 
     /// The newest version at or below `max_version`.
     fn newest_at(&self, max_version: u64) -> Option<&VersionEntry> {
-        self.newest_first().find(|entry| entry.version <= max_version)
+        self.newest_first()
+            .find(|entry| entry.version <= max_version)
     }
 
     /// Ascending commit order.
@@ -1058,11 +1059,14 @@ mod primary_delta_tests {
         assert_eq!(ascending, (1..=200).collect::<Vec<_>>());
         let descending: Vec<u64> = list.newest_first().map(|e| e.version).collect();
         assert_eq!(descending, (1..=200).rev().collect::<Vec<_>>());
-        assert_eq!(list.iter().rev().next().map(|e| e.version), Some(200));
+        assert_eq!(list.iter().next_back().map(|e| e.version), Some(200));
         assert_eq!(list.len(), 200);
         for (upto, copy) in &frozen {
             assert_eq!(copy.len() as u64, *upto);
-            assert_eq!(copy.iter().map(|e| e.version).collect::<Vec<_>>(), (1..=*upto).collect::<Vec<_>>());
+            assert_eq!(
+                copy.iter().map(|e| e.version).collect::<Vec<_>>(),
+                (1..=*upto).collect::<Vec<_>>()
+            );
             assert_eq!(copy.newest_at(u64::MAX).map(|e| e.version), Some(*upto));
         }
         assert_eq!(list.newest_at(100).map(|e| e.version), Some(100));
@@ -15992,7 +15996,12 @@ mod primary_index_tests {
         // throttle bounds.
         let worker = std::thread::spawn(move || {
             done_tx
-                .send(shared_get_at(&worker_db.shared, "docs", "missing", u64::MAX - 1))
+                .send(shared_get_at(
+                    &worker_db.shared,
+                    "docs",
+                    "missing",
+                    u64::MAX - 1,
+                ))
                 .unwrap();
         });
         let deadline = Instant::now() + Duration::from_secs(2);
