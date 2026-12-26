@@ -360,6 +360,36 @@ def _decode_result(result: Any) -> Any:
     return result
 
 
+def _decode_text(text: str) -> Any:
+    """Parse a result and decode its tagged values.
+
+    Every tagged value carries the literal key ``"$t"`` (the engine never
+    escapes ``$``), so a result whose text lacks it holds plain values only
+    and is returned as parsed. That one substring search replaces a Python
+    walk over every cell of every row.
+    """
+    result = json.loads(text)
+    if '"$t"' not in text:
+        return result
+    return _decode_result(result)
+
+
+# Encoded SQL text by statement. Applications repeat a small set of
+# statements, and encoding each one again on every call is measurable next
+# to a microsecond-scale point read. Bounded so ad-hoc SQL cannot grow it.
+_SQL_BYTES: dict[str, bytes] = {}
+_SQL_BYTES_LIMIT = 1024
+
+
+def _sql_bytes(sql: str) -> bytes:
+    encoded = _SQL_BYTES.get(sql)
+    if encoded is None:
+        encoded = sql.encode()
+        if len(_SQL_BYTES) < _SQL_BYTES_LIMIT:
+            _SQL_BYTES[sql] = encoded
+    return encoded
+
+
 def _decode_record(record: dict) -> dict:
     return {k: _decode_value(v) for k, v in record.items()}
 
@@ -475,17 +505,39 @@ def _is_json_native(value: Any) -> bool:
     return False
 
 
+_INT64_MIN = -(2 ** 63)
+_INT64_END = 2 ** 63
+_isfinite = math.isfinite
+
+
+def _all_json_native(values: Iterable[Any]) -> bool:
+    """`all(_is_json_native(v) for v in values)` without a generator and a
+    call per value: this runs for every parameter of every statement."""
+    for value in values:
+        cls = value.__class__
+        if cls is str or value is None or cls is bool:
+            continue
+        if cls is int:
+            if _INT64_MIN <= value < _INT64_END:
+                continue
+            return False
+        if cls is float and _isfinite(value):
+            continue
+        return False
+    return True
+
+
 def _encode_params(params: Any) -> list[Any] | dict[str, Any]:
     if isinstance(params, dict):
         if not all(isinstance(key, str) for key in params):
             raise TypeError("named SQL parameter keys must be strings")
-        if all(_is_json_native(value) for value in params.values()):
+        if _all_json_native(params.values()):
             return params
         return {key: _encode_param(value) for key, value in params.items()}
     if isinstance(params, (list, tuple)):
         # Plain numbers, strings, booleans and NULLs are already the wire
         # form: encode them straight from the caller's sequence.
-        if all(_is_json_native(value) for value in params):
+        if _all_json_native(params):
             return params
         return [_encode_param(value) for value in params]
     raise TypeError("SQL params must be a sequence or mapping")
@@ -536,7 +588,10 @@ class EliteSQL:
         self._native = None
         self._lib = None
         self._handle: Optional[ctypes.c_void_p] = None
-        self._lifecycle = threading.Condition()
+        # `_acquire`/`_release` take the lock itself: entering the Condition
+        # runs a Python-level `__enter__` twice per call.
+        self._lifecycle_lock = threading.RLock()
+        self._lifecycle = threading.Condition(self._lifecycle_lock)
         self._active_calls = 0
         self._closing = False
         # ctypes path: open snapshots and transactions, ended by close() so
@@ -596,7 +651,8 @@ class EliteSQL:
         self._handle = None
         self._forked = True
         # The parent's lock may have been held by another thread at fork.
-        self._lifecycle = threading.Condition()
+        self._lifecycle_lock = threading.RLock()
+        self._lifecycle = threading.Condition(self._lifecycle_lock)
         self._active_calls = 0
 
     # -- lifecycle
@@ -644,7 +700,7 @@ class EliteSQL:
         plus the context-manager protocol on a path where the FFI call itself
         takes a few microseconds.
         """
-        with self._lifecycle:
+        with self._lifecycle_lock:
             if self._handle is None or self._closing:
                 if getattr(self, "_forked", False):
                     raise EliteSQLError(
@@ -658,7 +714,7 @@ class EliteSQL:
             return self._handle
 
     def _release(self) -> None:
-        with self._lifecycle:
+        with self._lifecycle_lock:
             self._active_calls -= 1
             if self._active_calls == 0:
                 self._lifecycle.notify_all()
@@ -692,16 +748,16 @@ class EliteSQL:
         handle = self._acquire()
         try:
             if params is None:
-                status = lib.elitesql_query(handle, sql.encode(), ctypes.byref(out))
+                status = lib.elitesql_query(handle, _sql_bytes(sql), ctypes.byref(out))
             else:
                 encoded = _encode_json(_encode_params(params)).encode()
                 status = lib.elitesql_query_params(
-                    handle, sql.encode(), encoded, ctypes.byref(out)
+                    handle, _sql_bytes(sql), encoded, ctypes.byref(out)
                 )
         finally:
             self._release()
         _raise_if(lib, status)
-        return _decode_result(json.loads(_take_string(lib, out)))
+        return _decode_text(_take_string(lib, out))
 
     def cursor(self) -> "Cursor":
         return Cursor(self)
@@ -1153,14 +1209,15 @@ class Transaction:
                 return self._native.query(sql, params)
             except RuntimeError as exc:
                 _rethrow_native(exc)
+        lib = self._db._lib
         with self._lock:
             encoded = None if params is None else _encode_params(params)
             out = ctypes.c_void_p()
-            status = self._db._lib.elitesql_txn_query_params(
-                self._h(), sql.encode(), json.dumps(encoded).encode(), ctypes.byref(out)
+            status = lib.elitesql_txn_query_params(
+                self._h(), _sql_bytes(sql), _encode_json(encoded).encode(), ctypes.byref(out)
             )
-        _raise_if(self._db._lib, status)
-        return _decode_result(json.loads(_take_string(self._db._lib, out)))
+        _raise_if(lib, status)
+        return _decode_text(_take_string(lib, out))
 
     def cursor(self) -> "Cursor":
         return Cursor(self)

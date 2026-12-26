@@ -656,7 +656,122 @@ struct PrimaryIdx {
     frozen: Option<FrozenPrimary>,
 }
 
-type VersionList = Vec<VersionEntry>;
+/// Versions per block of a `VersionList`: what one write to a shared list
+/// copies at most.
+const VERSION_BLOCK: usize = 16;
+
+/// One row's resident versions in ascending commit order, stored as blocks
+/// newest first, each behind an `Arc`.
+///
+/// The published read view shares every list with the state, so the next
+/// write to a row finds its list shared. A plain vector was copied whole
+/// there: every update of a hot row copied the row's entire history since
+/// the last checkpoint, and after forty thousand updates of one row each
+/// update cost ten times the first. Here a write copies the newest block
+/// alone and shares the older ones, and a lookup of the newest visible
+/// version starts at the front.
+#[derive(Clone, Default)]
+struct VersionList {
+    head: Option<Arc<VersionBlock>>,
+    len: usize,
+}
+
+#[derive(Clone)]
+struct VersionBlock {
+    /// Ascending, never empty, at most `VERSION_BLOCK` entries.
+    entries: Vec<VersionEntry>,
+    older: Option<Arc<VersionBlock>>,
+}
+
+impl Drop for VersionBlock {
+    // Released iteratively: a long history is a long chain of blocks, and
+    // dropping it recursively could exhaust the stack.
+    fn drop(&mut self) {
+        let mut older = self.older.take();
+        while let Some(block) = older {
+            match Arc::try_unwrap(block) {
+                Ok(mut block) => older = block.older.take(),
+                Err(_) => break,
+            }
+        }
+    }
+}
+
+impl VersionList {
+    fn one(entry: VersionEntry) -> Self {
+        let mut list = Self::default();
+        list.push(entry);
+        list
+    }
+
+    fn from_ascending(entries: impl IntoIterator<Item = VersionEntry>) -> Self {
+        let mut list = Self::default();
+        for entry in entries {
+            list.push(entry);
+        }
+        list
+    }
+
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn push(&mut self, entry: VersionEntry) {
+        self.len += 1;
+        if let Some(head) = self.head.as_mut() {
+            if head.entries.len() < VERSION_BLOCK {
+                Arc::make_mut(head).entries.push(entry);
+                return;
+            }
+        }
+        let mut entries = Vec::with_capacity(VERSION_BLOCK);
+        entries.push(entry);
+        self.head = Some(Arc::new(VersionBlock {
+            entries,
+            older: self.head.take(),
+        }));
+    }
+
+    /// Newest first, without allocating.
+    fn newest_first(&self) -> impl Iterator<Item = &VersionEntry> + '_ {
+        std::iter::successors(self.head.as_deref(), |block| block.older.as_deref())
+            .flat_map(|block| block.entries.iter().rev())
+    }
+
+    /// The newest version at or below `max_version`.
+    fn newest_at(&self, max_version: u64) -> Option<&VersionEntry> {
+        self.newest_first().find(|entry| entry.version <= max_version)
+    }
+
+    /// Ascending commit order.
+    fn iter(&self) -> impl DoubleEndedIterator<Item = &VersionEntry> + Clone + '_ {
+        // Almost every row has one block, which is walked in place; only a
+        // longer history collects its blocks to reverse them.
+        let single = match self.head.as_deref() {
+            None => Some(&[][..]),
+            Some(block) if block.older.is_none() => Some(block.entries.as_slice()),
+            Some(_) => None,
+        };
+        let mut blocks: Vec<&[VersionEntry]> = Vec::new();
+        if single.is_none() {
+            blocks.extend(
+                std::iter::successors(self.head.as_deref(), |block| block.older.as_deref())
+                    .map(|block| block.entries.as_slice()),
+            );
+            blocks.reverse();
+        }
+        single.into_iter().chain(blocks).flatten()
+    }
+
+    /// Merge `other` in, ordered by version, one entry per version.
+    fn merge(&mut self, other: &VersionList) {
+        let mut all: Vec<VersionEntry> = self.iter().chain(other.iter()).cloned().collect();
+        all.sort_by_key(|entry| entry.version);
+        all.dedup_by_key(|entry| entry.version);
+        *self = Self::from_ascending(all);
+    }
+}
+
 /// Per table, shared with readers that took it out of the state lock
 /// (`PrimaryIdx::table_snapshot`); a write copies what they still hold.
 type PrimaryDelta = HashMap<String, Arc<PrimaryTableDelta>>;
@@ -804,11 +919,11 @@ impl PrimaryTableDelta {
             match last.as_str().cmp(id.as_str()) {
                 std::cmp::Ordering::Less => {
                     if last_chunk.entries.len() >= DELTA_CHUNK_ENTRIES {
-                        self.push_chunk(id, vec![entry]);
+                        self.push_chunk(id, VersionList::one(entry));
                     } else {
                         let chunk = Arc::make_mut(self.chunks.last_mut().expect("checked above"));
                         chunk.prefixes.push(id_prefix(&id));
-                        chunk.entries.push(Arc::new((id, vec![entry])));
+                        chunk.entries.push(Arc::new((id, VersionList::one(entry))));
                     }
                     return;
                 }
@@ -822,7 +937,7 @@ impl PrimaryTableDelta {
                 std::cmp::Ordering::Greater => {}
             }
         } else {
-            self.push_chunk(id, vec![entry]);
+            self.push_chunk(id, VersionList::one(entry));
             return;
         }
         match self.locate(&id) {
@@ -833,7 +948,7 @@ impl PrimaryTableDelta {
             }
             Err((chunk, at)) => {
                 let target = Arc::make_mut(&mut self.chunks[chunk]);
-                target.insert(at, id, vec![entry]);
+                target.insert(at, id, VersionList::one(entry));
                 if at == 0 {
                     self.firsts[chunk] = target.prefixes[0];
                 }
@@ -866,15 +981,12 @@ impl PrimaryTableDelta {
 
     fn merge_versions(&mut self, id: String, versions: &VersionList) {
         if self.get(&id).is_none() {
-            for version in versions {
+            for version in versions.iter() {
                 self.push(id.clone(), version.clone());
             }
             return;
         }
-        let merged = self.get_mut(&id).expect("checked above");
-        merged.extend(versions.iter().cloned());
-        merged.sort_unstable_by_key(|entry| entry.version);
-        merged.dedup_by_key(|entry| entry.version);
+        self.get_mut(&id).expect("checked above").merge(versions);
     }
 
     fn iter(&self) -> impl Iterator<Item = (&String, &VersionList)> + '_ {
@@ -928,6 +1040,46 @@ mod primary_delta_tests {
             version,
             kind: VKind::MemTombstone,
         }
+    }
+
+    /// A copy taken before a write keeps its versions, the writer sees every
+    /// version in order, and a long history drops without deep recursion.
+    #[test]
+    fn version_list_shares_old_blocks_and_orders_versions() {
+        let mut list = VersionList::default();
+        let mut frozen = Vec::new();
+        for version in 1..=200u64 {
+            list.push(entry(version));
+            if version % 37 == 0 {
+                frozen.push((version, list.clone()));
+            }
+        }
+        let ascending: Vec<u64> = list.iter().map(|e| e.version).collect();
+        assert_eq!(ascending, (1..=200).collect::<Vec<_>>());
+        let descending: Vec<u64> = list.newest_first().map(|e| e.version).collect();
+        assert_eq!(descending, (1..=200).rev().collect::<Vec<_>>());
+        assert_eq!(list.iter().rev().next().map(|e| e.version), Some(200));
+        assert_eq!(list.len(), 200);
+        for (upto, copy) in &frozen {
+            assert_eq!(copy.len() as u64, *upto);
+            assert_eq!(copy.iter().map(|e| e.version).collect::<Vec<_>>(), (1..=*upto).collect::<Vec<_>>());
+            assert_eq!(copy.newest_at(u64::MAX).map(|e| e.version), Some(*upto));
+        }
+        assert_eq!(list.newest_at(100).map(|e| e.version), Some(100));
+        assert!(list.newest_at(0).is_none());
+
+        let mut other = VersionList::from_ascending([entry(0), entry(50), entry(250)]);
+        other.merge(&list);
+        let merged: Vec<u64> = other.iter().map(|e| e.version).collect();
+        let mut want: Vec<u64> = (0..=200).collect();
+        want.push(250);
+        assert_eq!(merged, want);
+
+        let mut long = VersionList::default();
+        for version in 0..2_000_000u64 {
+            long.push(entry(version));
+        }
+        drop(long);
     }
 
     /// Random pushes, merges and range reads agree with a `BTreeMap`, and a
@@ -1001,7 +1153,7 @@ mod primary_delta_tests {
         check(&frozen_delta, &frozen_model);
         // Merging into the live delta leaves the clone alone.
         let id = model.keys().nth(5).unwrap().clone();
-        delta.merge_versions(id.clone(), &vec![entry(1)]);
+        delta.merge_versions(id.clone(), &VersionList::one(entry(1)));
         let versions = model.get_mut(&id).unwrap();
         versions.push(1);
         versions.sort_unstable();
@@ -1098,11 +1250,7 @@ impl PrimaryTableView<'_> {
             .flatten()
             .filter_map(|delta| delta.get(id))
         {
-            if let Some(entry) = versions
-                .iter()
-                .rev()
-                .find(|entry| entry.version <= max_version)
-            {
+            if let Some(entry) = versions.newest_at(max_version) {
                 if newest
                     .as_ref()
                     .is_none_or(|current| entry.version > current.version)
@@ -1464,11 +1612,7 @@ impl PrimaryIdx {
         .into_iter()
         .flatten()
         {
-            if let Some(entry) = delta
-                .iter()
-                .rev()
-                .find(|entry| entry.version <= max_version)
-            {
+            if let Some(entry) = delta.newest_at(max_version) {
                 if newest
                     .as_ref()
                     .is_none_or(|current| entry.version > current.version)
@@ -2380,6 +2524,13 @@ pub(crate) struct ReadView {
 /// publishes the view, so this waits a moment at most; `None` after that
 /// sends the caller to the locked path.
 fn view_covering(shared: &Shared, version: u64) -> Option<Arc<ReadView>> {
+    // `u64::MAX` asks for the newest committed state, which is what the
+    // current view holds: it is replaced before the write lock is released,
+    // so no reader of the lock could see anything newer. No view ever
+    // reaches that version, and waiting for one only cost 64 yields per read.
+    if version == u64::MAX {
+        return Some(shared.state.view());
+    }
     for _ in 0..64 {
         let view = shared.state.view();
         if view.version >= version {
@@ -14809,7 +14960,7 @@ fn find_eq_streaming(
             let Some(VersionEntry {
                 kind: VKind::MemPut(payload),
                 ..
-            }) = versions.iter().rev().find(|entry| {
+            }) = versions.newest_first().find(|entry| {
                 st.catalog
                     .table(table)
                     .is_some_and(|schema| entry.version > schema.epoch)
@@ -15835,8 +15986,14 @@ mod primary_index_tests {
         assert!(held.counted);
         let worker_db = db.clone();
         let (done_tx, done_rx) = mpsc::channel();
+        // A read of the newest state is answered by the read view and never
+        // queues for the state lock, so it is not admitted at all. Only a
+        // version the view does not cover yet takes the locked path this
+        // throttle bounds.
         let worker = std::thread::spawn(move || {
-            done_tx.send(worker_db.get("docs", "missing")).unwrap();
+            done_tx
+                .send(shared_get_at(&worker_db.shared, "docs", "missing", u64::MAX - 1))
+                .unwrap();
         });
         let deadline = Instant::now() + Duration::from_secs(2);
         while db

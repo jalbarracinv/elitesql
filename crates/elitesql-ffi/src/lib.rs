@@ -299,7 +299,7 @@ pub unsafe extern "C" fn elitesql_query(
         let handle = unsafe { db_ref(db)? };
         let sql = unsafe { cstr(sql)? };
         let out = with_deadline(handle.statement_timeout, || handle.db.query(sql))?;
-        out_string(result_json, jsonio::output_to_json(&out).to_string())
+        out_string(result_json, jsonio::output_to_json_string(&out))
     })
 }
 
@@ -325,7 +325,7 @@ pub unsafe extern "C" fn elitesql_query_params(
         let out = with_deadline(handle.statement_timeout, || {
             jsonio::query_with_params_json(&handle.db, sql, &params)
         })?;
-        out_string(result_json, jsonio::output_to_json(&out).to_string())
+        out_string(result_json, jsonio::output_to_json_string(&out))
     })
 }
 
@@ -382,7 +382,7 @@ pub unsafe extern "C" fn elitesql_txn_query_params(
         let out = with_deadline(timeout, || {
             jsonio::query_txn_with_params_json(transaction, sql, &params)
         })?;
-        out_string(result_json, jsonio::output_to_json(&out).to_string())
+        out_string(result_json, jsonio::output_to_json_string(&out))
     })
 }
 

@@ -398,6 +398,61 @@ pub fn output_to_json_with(out: &QueryOutput, encoding: VectorEncoding) -> J {
     }
 }
 
+/// `output_to_json(out).to_string()`, written straight into the text.
+///
+/// Building the `serde_json::Value` tree first allocated every row and copied
+/// every string once more only to print it; for a point read that was a
+/// sizeable part of the whole call. Plain cells are printed here and tagged
+/// ones go through `value_to_json`, so the text is byte for byte the same.
+pub fn output_to_json_string(out: &QueryOutput) -> String {
+    use std::io::Write as _;
+    let QueryOutput::Rows { columns, rows } = out else {
+        return output_to_json(out).to_string();
+    };
+    let mut text: Vec<u8> = Vec::with_capacity(32 + 16 * columns.len() + 48 * rows.len());
+    text.extend_from_slice(b"{\"columns\":[");
+    for (position, column) in columns.iter().enumerate() {
+        if position > 0 {
+            text.push(b',');
+        }
+        push_json_str(&mut text, column);
+    }
+    text.extend_from_slice(b"],\"rows\":[");
+    for (row_position, row) in rows.iter().enumerate() {
+        if row_position > 0 {
+            text.push(b',');
+        }
+        text.push(b'[');
+        for (position, cell) in row.iter().enumerate() {
+            if position > 0 {
+                text.push(b',');
+            }
+            match cell {
+                Value::Null => text.extend_from_slice(b"null"),
+                Value::Bool(true) => text.extend_from_slice(b"true"),
+                Value::Bool(false) => text.extend_from_slice(b"false"),
+                Value::Int64(n)
+                    if (-9_007_199_254_740_991..=9_007_199_254_740_991).contains(n) =>
+                {
+                    let _ = write!(text, "{n}");
+                }
+                Value::Text(s) => push_json_str(&mut text, s),
+                other => {
+                    let _ = write!(text, "{}", value_to_json(other));
+                }
+            }
+        }
+        text.push(b']');
+    }
+    text.extend_from_slice(b"]}");
+    String::from_utf8(text).expect("JSON text is UTF-8")
+}
+
+/// serde_json's own escaping, so strings print exactly as the tree did.
+fn push_json_str(text: &mut Vec<u8>, value: &str) {
+    serde_json::to_writer(text, value).expect("writing to a Vec cannot fail");
+}
+
 /// Execute SQL with separately encoded positional (JSON array) or named
 /// (JSON object) parameters. Values use the same native/tagged representation
 /// as query results, so no SQL text interpolation is involved.
@@ -1131,5 +1186,59 @@ mod vector_encoding_tests {
         assert!(json_to_value(&json!({"$t": "vector", "f32": "AAA"})).is_err());
         assert!(json_to_value(&json!({"$t": "vector", "f32": "AACAfw=="})).is_err()); // +inf
         assert!(json_to_value(&json!({"$t": "vector", "f16": "AAA=", "f32": "AAAAAA=="})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod output_text_tests {
+    use super::*;
+
+    /// The direct writer prints exactly what the `Value` tree printed, for
+    /// every kind of cell, including escapes and the tagged forms.
+    #[test]
+    fn direct_rows_text_matches_the_json_tree() {
+        let cells = vec![
+            Value::Null,
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Int64(0),
+            Value::Int64(-42),
+            Value::Int64(9_007_199_254_740_991),
+            Value::Int64(9_007_199_254_740_992),
+            Value::Int64(i64::MIN),
+            Value::Float64(1.0),
+            Value::Float64(-0.25),
+            Value::Float64(1e300),
+            Value::Float64(f64::NAN),
+            Value::Float64(f64::INFINITY),
+            Value::Text(String::new()),
+            Value::Text("plain".into()),
+            Value::Text("quote \" slash \\ newline \n tab \t nul \u{0} bell \u{7} é 漢 🎉 $t".into()),
+            Value::Blob(vec![0, 1, 254, 255]),
+            Value::Timestamp(1_700_000_000_123_456),
+            Value::Date(19_000),
+            Value::Time(3_600_000_001),
+            Value::Vector(vec![0.5, -1.25]),
+            Value::Json(serde_json::json!({"a": [1, 2, {"b": null}], "big": 18446744073709551615u64})),
+        ];
+        let columns = vec!["id".to_string(), "we\"ird\\col".to_string()];
+        for rows in [
+            vec![],
+            vec![cells.clone()],
+            cells.chunks(3).map(<[Value]>::to_vec).collect::<Vec<_>>(),
+        ] {
+            let out = QueryOutput::Rows {
+                columns: columns.clone(),
+                rows,
+            };
+            assert_eq!(output_to_json_string(&out), output_to_json(&out).to_string());
+        }
+        for out in [
+            QueryOutput::Affected(3),
+            QueryOutput::None,
+            QueryOutput::Inserted { ids: vec!["x".into()] },
+        ] {
+            assert_eq!(output_to_json_string(&out), output_to_json(&out).to_string());
+        }
     }
 }

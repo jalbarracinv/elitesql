@@ -60,7 +60,8 @@ class ParameterEncodingTests(unittest.TestCase):
         db = EliteSQL.__new__(EliteSQL)
         db._lib = FakeLib()
         db._handle = ctypes.c_void_p(1)
-        db._lifecycle = threading.Condition()
+        db._lifecycle_lock = threading.RLock()
+        db._lifecycle = threading.Condition(db._lifecycle_lock)
         db._active_calls = 0
         db._closing = False
         entered = threading.Event()

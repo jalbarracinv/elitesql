@@ -374,7 +374,7 @@ pub(super) fn flush_frozen_checkpoint_inner(
             }
             let id_start = mem_ids.len();
             mem_ids.extend_from_slice(id.as_bytes());
-            for version in versions {
+            for version in versions.iter() {
                 let payload = match &version.kind {
                     VKind::MemPut(payload) => Some(payload.clone()),
                     VKind::MemTombstone => None,
