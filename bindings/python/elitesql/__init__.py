@@ -34,7 +34,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 # Kept equal to the Rust workspace version by scripts/check-versions.sh.
-__version__ = "0.2.0b8"
+__version__ = "0.2.0b9"
 
 __all__ = [
     "EliteSQL", "SidecarClient", "Snapshot", "Transaction", "SidecarTransaction", "Cursor",

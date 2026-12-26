@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.2.0-beta.9 (`0.2.0b9` on PyPI) — 2026-12-26
+
+Faster updates of a row that changes often, and cheaper point reads. No client
+change is needed, and results are the same.
+
+- Updating the same row many times between checkpoints no longer gets slower
+  with each update. Every update copied all the versions the row had since the
+  last checkpoint; it now copies the newest sixteen at most.
+- A read of the newest committed state no longer yields the thread 64 times
+  before it is answered.
+- C API (and the Python ctypes path, which uses it): query results are written
+  straight to JSON text instead of through a JSON tree. The text is byte for
+  byte the same.
+- Python, ctypes path (`ELITESQL_USE_CTYPES=1`, or no native extension): less
+  work per statement. The encoded SQL text is kept for repeated statements,
+  and results without dates, blobs or vectors are returned as parsed.
+
 ## 0.2.0-beta.8 (`0.2.0b8` on PyPI) — 2026-12-25
 
 Less memory held by the sidecar on Linux. No client change is needed.

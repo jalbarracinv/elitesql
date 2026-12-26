@@ -4,7 +4,7 @@
 
 # EliteSQL
 
-> **Beta release `0.2.0-beta.8` (`0.2.0b8` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: the sidecar holds much less memory after large results on Linux, and its `stats` tell where the memory is. Minor API refinements may still occur before 1.0.
+> **Beta release `0.2.0-beta.9` (`0.2.0b9` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: updating the same row many times no longer gets slower with each update, and point reads cost less. Minor API refinements may still occur before 1.0.
 
 > **A tiny operational database for AI-native apps.**
 > Records, SQL, concurrent durable transactions, BM25, and native HNSW in one `pip install`.
@@ -77,6 +77,7 @@ db = EliteSQL("app.esql")
 | Beta 0.2.0-beta.6 | Binary vectors over the sidecar (`vector_encoding`), decoded rows from `SidecarClient.streaming_cursor` | Complete |
 | Beta 0.2.0-beta.7 | Token roles, bounded joins, disk reserve, statement timeouts, sidecar hardening, linear cascades | Complete |
 | Beta 0.2.0-beta.8 | Less resident memory in the sidecar after large results, memory breakdown in `stats` | Complete |
+| Beta 0.2.0-beta.9 | Repeated updates of one row stay fast, cheaper point reads, less overhead on the Python ctypes path | Complete |
 
 Verification covers Rust and doc tests (MVCC, recovery, sorted bulk loading, bounded-memory execution,
 compaction, salvage, backup/restore, randomized model, SQL and parameter suites,
