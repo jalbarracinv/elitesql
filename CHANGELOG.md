@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.2.0-beta.12 (`0.2.0b12` on PyPI) — 2026-12-28
+
+Cheaper whole-table reads. No client change is needed, results are the same,
+and so is the file format.
+
+- A query that reads a table without an `AUTO_INCREMENT` key no longer copies
+  every column name per row to add the implicit `id`, and an aggregate that
+  does not name `id` does not build it.
+- An aggregate filtered by equality on a column without an index streams the
+  table like any other scan, instead of going through batches of ids.
+- Dates and times written as text in a filter are read once per statement, not
+  once per row.
+- Together, a count with a few filters over a table of 30,000 rows takes about
+  60% of the time it took.
+
 ## 0.2.0-beta.11 (`0.2.0b11` on PyPI) — 2026-12-28
 
 Ranges on an indexed column read only the rows they reach. No client change is

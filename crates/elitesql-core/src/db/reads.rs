@@ -35,7 +35,7 @@ pub(super) fn shared_get_at_keep(
             let mut record = decode_entry(shared, &view.readers, &entry.kind, &projection)?;
             if let Some(record) = record.as_mut() {
                 if schema.has_implicit_id() {
-                    record.insert(ID_COLUMN, Value::Text(id.to_owned()));
+                    projection.attach_id(record, id);
                 }
             }
             return Ok(record);
@@ -83,7 +83,7 @@ pub(super) fn shared_get_at_keep(
         VKind::MemTombstone | VKind::SegTombstone => return Ok(None),
     };
     if implicit_id {
-        record.insert(ID_COLUMN, Value::Text(id.to_owned()));
+        projection.attach_id(&mut record, id);
     }
     Ok(Some(record))
 }
@@ -222,7 +222,7 @@ impl RowHandles {
         let mut record =
             read_record_kind_keep(&self.blobs, &self.readers, &self.kinds[index], &projection)?;
         if schema.has_implicit_id() {
-            record.insert(ID_COLUMN, Value::Text(self.ids[index].clone()));
+            projection.attach_id(&mut record, &self.ids[index]);
         }
         Ok(record)
     }
@@ -372,7 +372,7 @@ pub(super) fn shared_scan_batch(
         }
         let mut record = read_record_kind_keep(&blobs, &readers, kind, &projection)?;
         if implicit_id {
-            record.insert(ID_COLUMN, Value::Text(id.to_owned()));
+            projection.attach_id(&mut record, id);
         }
         if let Some(budget) = max_bytes {
             let bytes = decoded_record_bytes(&record)
@@ -572,8 +572,9 @@ pub(super) fn shared_scan_visit(
                 }
             }
             let mut record = read_record_kind_keep(&blobs, &all_readers, &entry.kind, &projection)?;
-            if implicit_id {
-                record.insert(ID_COLUMN, Value::Text(id.to_owned()));
+            // The visitor keeps no row, so an id nobody named is not made.
+            if implicit_id && projection.wants_id() {
+                projection.attach_id(&mut record, id);
             }
             if !visit(record)? {
                 stopped = true;
@@ -632,7 +633,7 @@ pub(super) fn shared_rows_by_ids(
         if let Some(entry) = entry {
             let mut record = read_record_kind_keep(&blobs, &all_readers, &entry.kind, &projection)?;
             if implicit_id {
-                record.insert(ID_COLUMN, Value::Text(id.clone()));
+                projection.attach_id(&mut record, id);
             }
             if !record_fits_batch(&record, id, Some(byte_budget), &mut retained_bytes)? {
                 break;

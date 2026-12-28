@@ -2881,7 +2881,7 @@ fn decode_prepared_batch(
         let id = span.of(prepared_ids);
         let mut record = read_record_kind_keep(blobs, readers, kind, projection)?;
         if implicit_id {
-            record.insert(ID_COLUMN, Value::Text(id.to_owned()));
+            projection.attach_id(&mut record, id);
         }
         if !record_fits_batch(&record, id, byte_budget, &mut retained_bytes)? {
             break;
@@ -15839,6 +15839,8 @@ pub(crate) struct RowProjection<'a> {
     /// Wanted names, for payloads written before format_version 3.
     keep: Option<&'a [&'a str]>,
     plan: Option<PositionalPlan>,
+    /// The layout of a complete row followed by the implicit id.
+    layout_with_id: Option<Arc<[Box<str>]>>,
 }
 
 /// Which storage positions a projection keeps. Tables are narrower than 64
@@ -15909,7 +15911,41 @@ impl<'a> RowProjection<'a> {
                 columns,
             }
         });
-        RowProjection { keep, plan }
+        let layout_with_id = plan
+            .as_ref()
+            .filter(|_| schema.is_some_and(TableSchema::has_implicit_id))
+            .map(|plan| {
+                crate::record::layout_for(
+                    plan.layout
+                        .iter()
+                        .map(|name| &**name)
+                        .chain(std::iter::once(ID_COLUMN)),
+                )
+            });
+        RowProjection {
+            keep,
+            plan,
+            layout_with_id,
+        }
+    }
+
+    /// Whether the projection names the id.
+    pub(crate) fn wants_id(&self) -> bool {
+        self.keep.is_none_or(|keep| keep.contains(&ID_COLUMN))
+    }
+
+    /// Add the implicit id, which is not in the payload, to a row. The names
+    /// stay shared: copying them out per row was a third of a scan's cost.
+    pub(crate) fn attach_id(&self, record: &mut Record, id: &str) {
+        let value = Value::Text(id.to_owned());
+        match &self.layout_with_id {
+            Some(names) if names.len() == record.len() + 1 && !record.contains_key(ID_COLUMN) => {
+                record.push_shared(names, value);
+            }
+            _ => {
+                record.insert(ID_COLUMN, value);
+            }
+        }
     }
 
     /// True when the projection asked for no column at all (`SELECT count(*)`).

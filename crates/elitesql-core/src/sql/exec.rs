@@ -3133,7 +3133,13 @@ fn visit_single_table_rows_measured(
     let filter = scan_filter_from(table, 0, pushed);
     let single_row = driver_yields_at_most_one_row(table, &driver);
     let mut row: ExecRow = vec![None];
-    if matches!(driver, TableDriver::Scan) {
+    // An equality on a column without an index reads the whole table too.
+    let whole_table = match &driver {
+        TableDriver::Scan => true,
+        TableDriver::Equality(column, _) => !has_secondary_index(table, column),
+        _ => false,
+    };
+    if whole_table {
         // A full scan streams: the visitor keeps no row, so what the
         // statement holds is the one row in hand. The largest seen so far
         // is what gets measured.
@@ -3560,6 +3566,45 @@ fn exec_select(db: &Db, stmt: &SelectStmt) -> Result<QueryOutput> {
     exec_select_resolved(db, stmt, resolved, &mut reservation)
 }
 
+/// Give the text literals compared with a date, time or timestamp column that
+/// column's type. The comparison reads such a text the same way, but once per
+/// row. A text that is not valid stays, and fails where it always did.
+fn type_literals(tables: &[TableCtx], predicate: &mut RExpr) {
+    let typed = |(ti, column): &(usize, String), value: &mut Value| {
+        let ty = tables[*ti].schema.column(column).map(|column| column.ty);
+        if let (
+            Value::Text(_),
+            Some(ty @ (ColumnType::Date | ColumnType::Time | ColumnType::Timestamp)),
+        ) = (&*value, ty)
+        {
+            if let Some(parsed) = coerce_for_lookup(value, ty) {
+                *value = parsed;
+            }
+        }
+    };
+    match predicate {
+        RExpr::Cmp { left, right, .. } => match (left, right) {
+            (RVal::Col(ti, column), RVal::Val(value))
+            | (RVal::Val(value), RVal::Col(ti, column)) => {
+                typed(&(*ti, column.clone()), value);
+            }
+            _ => {}
+        },
+        RExpr::InList { col, list, .. } => {
+            for value in list {
+                typed(col, value);
+            }
+        }
+        RExpr::IsNull { .. } => {}
+        RExpr::And(parts) | RExpr::Or(parts) => {
+            for part in parts {
+                type_literals(tables, part);
+            }
+        }
+        RExpr::Not(inner) => type_literals(tables, inner),
+    }
+}
+
 fn exec_select_resolved(
     db: &Db,
     stmt: &SelectStmt,
@@ -3568,10 +3613,13 @@ fn exec_select_resolved(
 ) -> Result<QueryOutput> {
     let ResolvedQuery {
         tables,
-        pushdown,
-        residual,
+        mut pushdown,
+        mut residual,
         is_aggregate,
     } = resolved;
+    for predicate in pushdown.iter_mut().flatten().chain(&mut residual) {
+        type_literals(&tables, predicate);
+    }
 
     if tables.len() == 1 {
         if is_aggregate {

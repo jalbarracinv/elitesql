@@ -135,6 +135,14 @@ impl Record {
         }
     }
 
+    /// Append a value, taking `names` (this row's names plus the new one, as
+    /// `layout_for` shares them) instead of copying the shared names out.
+    pub(crate) fn push_shared(&mut self, names: &Arc<[Box<str>]>, value: Value) {
+        self.values.push(value);
+        debug_assert_eq!(names.len(), self.values.len());
+        self.names = Names::Shared(names.clone());
+    }
+
     /// Move a column's value out, leaving NULL in its place and the row's
     /// shape untouched.
     ///
