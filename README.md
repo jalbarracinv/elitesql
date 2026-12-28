@@ -88,7 +88,7 @@ parity, vector recall, BM25/hybrid, blobs and read-only), crash injection with r
 `kill -9` of live processes, corruption and SQL-parser fuzzing, plus Python
 parameter, native-extension and `asyncio` tests and real Node sidecar roundtrips. Run `bash scripts/acceptance.sh`
 for formatting, Clippy, the workspace suite, FFI, both clients and external sort
-under a 128-descriptor limit. CI defines Linux/macOS and Rust 1.89/1.93.1 jobs,
+under a 128-descriptor limit. CI runs it on Linux with Rust 1.89 and 1.93.1; `scripts/release.sh` runs it on macOS before a release,
 with Python 3.12 and Node.js 24 for the bindings.
 The [implementation report](docs/implementacion-plan.md) records local evidence
 and the [audit](docs/auditoria-y-plan-2026-09-10.md) explains the changes.

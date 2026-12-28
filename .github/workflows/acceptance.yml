@@ -1,6 +1,10 @@
 name: Acceptance
+# Linux only: macOS is tested on the maintainer's Mac by scripts/release.sh,
+# which publishes nothing unless both pass. A tag is a commit of main that
+# already passed, so tags do not run it again.
 on:
   push:
+    branches: ['**']
   pull_request:
 permissions:
   contents: read
@@ -9,9 +13,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15]
         rust: [1.89.0, 1.93.1]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7

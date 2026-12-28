@@ -68,6 +68,11 @@ artifacts and `ELITESQL_WHEEL_PLATFORM=` names the platform tag; Linux wheels me
 distribution are built inside `quay.io/pypa/manylinux_2_28_<arch>` so they run
 on glibc 2.28 or newer.
 
+`bash scripts/release.sh` publishes the version at the tip of `origin/main`. It
+runs the full acceptance suite on this Mac against a clean copy of that commit,
+checks that GitHub passed it on Linux, and only then pushes the `v*` tag.
+`--check` does everything but the tag.
+
 The `Wheels` GitHub workflow does this for Linux x86_64, Linux aarch64 and
 macOS arm64 on every `v*` tag, smoke-tests each wheel from a clean virtualenv,
 attaches them to the GitHub Release, and uploads them to PyPI through
