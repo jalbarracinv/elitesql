@@ -150,7 +150,7 @@ INSERT [IGNORE] INTO tabla [(columna, ...)]
   [ON CONFLICT DO NOTHING] [RETURNING columna, ...]
 SELECT proyección FROM tabla [alias]
   [JOIN/LEFT JOIN/RIGHT JOIN tabla [alias] ON alias.col = alias.col]
-  [WHERE predicado] [GROUP BY columna, ...] [HAVING predicado]
+  [WHERE predicado] [GROUP BY columna | alias | date_trunc(...), ...] [HAVING predicado]
   [ORDER BY columna [COLLATE unicode|binary] [ASC|DESC], ...]
   [LIMIT entero] [OFFSET entero]
 EXPLAIN SELECT ...
@@ -230,7 +230,16 @@ comprobados. Otras expresiones se calculan en la aplicación.
 Funciones de agregación: `COUNT(*)`, `COUNT(col)`, `COUNT(DISTINCT col)`,
 `SUM(col)`, `AVG(col)`, `MIN(col)` y `MAX(col)`. La forma global de
 `COUNT(DISTINCT col)` ignora `NULL` y derrama bajo el presupuesto de memoria.
-Toda columna seleccionada que no sea agregada debe estar en `GROUP BY`. No hay
+Toda columna seleccionada que no sea agregada debe estar en `GROUP BY`.
+
+Para agrupar por periodo, `date_trunc('month', at, '-05:00') AS mes` en `SELECT`
+y `GROUP BY mes`. Unidades: `minute`, `hour`, `day`, `week` (desde el lunes),
+`month`, `quarter` y `year`, sobre `timestamp` o `date`. El tercer argumento,
+opcional, es una diferencia fija con UTC; no acepta nombres de zona ni
+parámetros. Devuelve el instante en que empieza el periodo. En `WHERE` no se
+usa: filtra la columna por rango. Los periodos sin filas no aparecen.
+
+No hay
 `INSERT ... SELECT`, `UPDATE/DELETE ... RETURNING`, subconsultas, ventanas ni
 sentencias SQL desnudas `BEGIN`/`COMMIT`; las transacciones se abren mediante
 la API.

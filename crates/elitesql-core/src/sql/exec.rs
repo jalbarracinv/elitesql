@@ -1679,11 +1679,13 @@ fn needed_columns<'a>(
     for item in &stmt.projection {
         match item {
             SelectItem::Star => return None,
-            SelectItem::Column { col, .. } => match resolve_col_ref(tables, col) {
-                Ok((index, name)) if index == ti => add(name, &mut out),
-                Ok(_) => {}
-                Err(_) => return None,
-            },
+            SelectItem::Column { col, .. } | SelectItem::DateTrunc { col, .. } => {
+                match resolve_col_ref(tables, col) {
+                    Ok((index, name)) if index == ti => add(name, &mut out),
+                    Ok(_) => {}
+                    Err(_) => return None,
+                }
+            }
             SelectItem::Aggregate { arg: Some(col), .. } => match resolve_col_ref(tables, col) {
                 Ok((index, name)) if index == ti => add(name, &mut out),
                 Ok(_) => {}
@@ -1692,11 +1694,18 @@ fn needed_columns<'a>(
             SelectItem::Aggregate { arg: None, .. } => {}
         }
     }
-    for col in stmt
-        .group_by
-        .iter()
-        .chain(stmt.order_by.iter().map(|key| &key.column))
-    {
+    // ORDER BY after a GROUP BY names output columns, already added above.
+    let order_by = if stmt.group_by.is_empty() {
+        stmt.order_by.as_slice()
+    } else {
+        &[]
+    };
+    let group_by = stmt.group_by.iter().filter_map(|item| match item {
+        // An alias stands for a SELECT item, already added above.
+        GroupItem::Column(col) => select_alias(tables, stmt, col).is_none().then_some(col),
+        GroupItem::DateTrunc { col, .. } => Some(col),
+    });
+    for col in group_by.chain(order_by.iter().map(|key| &key.column)) {
         match resolve_col_ref(tables, col) {
             Ok((index, name)) if index == ti => add(name, &mut out),
             Ok(_) => {}
@@ -2251,7 +2260,7 @@ fn projection_plan<'a>(
                 columns.push(alias.clone().unwrap_or_else(|| name.to_owned()));
                 extract.push((ti, name));
             }
-            SelectItem::Aggregate { .. } => {
+            SelectItem::DateTrunc { .. } | SelectItem::Aggregate { .. } => {
                 return Err(Error::Sql(
                     "aggregate projection reached non-aggregate executor".into(),
                 ));
@@ -3922,6 +3931,93 @@ fn resolve_having_operand(
     })
 }
 
+/// One GROUP BY key: a column, or `date_trunc` of one.
+#[derive(Debug, Clone, PartialEq)]
+struct GroupKey {
+    col: (usize, String),
+    trunc: Option<DateTrunc>,
+}
+
+impl GroupKey {
+    fn value(&self, row: &ExecRow) -> Result<Value> {
+        let value = col_value_ref(row, self.col.0, &self.col.1);
+        match &self.trunc {
+            Some(trunc) => trunc.apply(value),
+            None => Ok(value.clone()),
+        }
+    }
+
+    fn encode(&self, row: &ExecRow, key: &mut Vec<u8>) -> Result<()> {
+        let value = col_value_ref(row, self.col.0, &self.col.1);
+        match &self.trunc {
+            Some(trunc) => encode_value(key, &trunc.apply(value)?),
+            None => encode_value(key, value),
+        }
+        Ok(())
+    }
+}
+
+fn trunc_key(tables: &[TableCtx], trunc: &DateTrunc, col: &ColumnRef) -> Result<GroupKey> {
+    let col = resolve_col(tables, col)?;
+    trunc.validate(&col.1, col_type(tables, col.0, &col.1))?;
+    Ok(GroupKey {
+        col,
+        trunc: Some(*trunc),
+    })
+}
+
+/// The SELECT item a bare GROUP BY name stands for. As in PostgreSQL, a
+/// column of the tables wins over an alias with the same name.
+fn select_alias<'a>(
+    tables: &[TableCtx],
+    stmt: &'a SelectStmt,
+    name: &ColumnRef,
+) -> Option<&'a SelectItem> {
+    if name.table.is_some()
+        || tables
+            .iter()
+            .any(|table| has_col(&table.schema, &name.column))
+    {
+        return None;
+    }
+    stmt.projection.iter().find(|item| match item {
+        SelectItem::Column { alias, .. } => alias
+            .as_ref()
+            .is_some_and(|alias| alias.eq_ignore_ascii_case(&name.column)),
+        SelectItem::DateTrunc { alias, .. } => alias
+            .as_deref()
+            .unwrap_or("date_trunc")
+            .eq_ignore_ascii_case(&name.column),
+        SelectItem::Star | SelectItem::Aggregate { .. } => false,
+    })
+}
+
+fn group_key(tables: &[TableCtx], stmt: &SelectStmt, item: &GroupItem) -> Result<GroupKey> {
+    let plain = |col: &ColumnRef| {
+        Ok(GroupKey {
+            col: resolve_col(tables, col)?,
+            trunc: None,
+        })
+    };
+    match item {
+        GroupItem::DateTrunc { trunc, col } => trunc_key(tables, trunc, col),
+        GroupItem::Column(name) => match select_alias(tables, stmt, name) {
+            Some(SelectItem::DateTrunc { trunc, col, .. }) => trunc_key(tables, trunc, col),
+            Some(SelectItem::Column { col, .. }) => plain(col),
+            _ => plain(name),
+        },
+    }
+}
+
+/// The grouped columns HAVING can name, with this group's values.
+fn having_group_map(keys: &[GroupKey], values: &[Value]) -> HashMap<(usize, String), Value> {
+    keys.iter()
+        .zip(values)
+        .filter(|(key, _)| key.trunc.is_none())
+        .map(|(key, value)| (key.col.clone(), value.clone()))
+        .collect()
+}
+
 enum OutCol {
     Group(usize),
     Agg(usize),
@@ -3932,7 +4028,7 @@ enum OutCol {
 /// and the resolved HAVING. Both aggregate executors and `EXPLAIN` build it,
 /// so all three agree on which aggregate queries are legal.
 struct AggregatePlan {
-    group_cols: Vec<(usize, String)>,
+    group_cols: Vec<GroupKey>,
     specs: Vec<AggSpec>,
     headers: Vec<String>,
     out_cols: Vec<OutCol>,
@@ -3940,12 +4036,16 @@ struct AggregatePlan {
 }
 
 fn aggregate_plan(tables: &[TableCtx], stmt: &SelectStmt) -> Result<AggregatePlan> {
-    let group_cols: Vec<(usize, String)> = stmt
+    let group_cols: Vec<GroupKey> = stmt
         .group_by
         .iter()
-        .map(|column| resolve_col(tables, column))
+        .map(|item| group_key(tables, stmt, item))
         .collect::<Result<_>>()?;
-    let group_set: HashSet<(usize, String)> = group_cols.iter().cloned().collect();
+    let group_set: HashSet<(usize, String)> = group_cols
+        .iter()
+        .filter(|key| key.trunc.is_none())
+        .map(|key| key.col.clone())
+        .collect();
     let mut specs = Vec::new();
     let mut headers = Vec::new();
     let mut out_cols = Vec::new();
@@ -3959,7 +4059,9 @@ fn aggregate_plan(tables: &[TableCtx], stmt: &SelectStmt) -> Result<AggregatePla
             }
             SelectItem::Column { col, alias } => {
                 let resolved = resolve_col(tables, col)?;
-                let Some(group_index) = group_cols.iter().position(|group| *group == resolved)
+                let Some(group_index) = group_cols
+                    .iter()
+                    .position(|group| group.trunc.is_none() && group.col == resolved)
                 else {
                     return Err(Error::Sql(format!(
                         "column '{}' must appear in GROUP BY",
@@ -3967,6 +4069,17 @@ fn aggregate_plan(tables: &[TableCtx], stmt: &SelectStmt) -> Result<AggregatePla
                     )));
                 };
                 headers.push(alias.clone().unwrap_or_else(|| resolved.1.clone()));
+                out_cols.push(OutCol::Group(group_index));
+            }
+            SelectItem::DateTrunc { trunc, col, alias } => {
+                let key = trunc_key(tables, trunc, col)?;
+                let Some(group_index) = group_cols.iter().position(|group| *group == key) else {
+                    return Err(Error::Sql(format!(
+                        "{} must appear in GROUP BY",
+                        trunc.describe(&col.column)
+                    )));
+                };
+                headers.push(alias.clone().unwrap_or_else(|| "date_trunc".into()));
                 out_cols.push(OutCol::Group(group_index));
             }
             SelectItem::Aggregate {
@@ -4046,7 +4159,7 @@ fn aggregate_order_positions(
 #[allow(clippy::too_many_arguments)]
 fn queue_aggregate_group(
     sorter: &mut SpillSorter<'_>,
-    group_cols: &[(usize, String)],
+    group_cols: &[GroupKey],
     out_cols: &[OutCol],
     having: Option<&RExpr>,
     order_positions: &[(usize, SortSpec)],
@@ -4059,11 +4172,7 @@ fn queue_aggregate_group(
         .map(AggState::finish)
         .collect::<Result<_>>()?;
     if let Some(expr) = having {
-        let group_map: HashMap<(usize, String), Value> = group_cols
-            .iter()
-            .cloned()
-            .zip(group_values.iter().cloned())
-            .collect();
+        let group_map = having_group_map(group_cols, &group_values);
         if !eval_ctx(&Vec::new(), expr, Some((&group_map, &aggregate_values)))?.is_true() {
             return Ok(());
         }
@@ -4112,7 +4221,7 @@ fn hash_aggregate_single_table(
     table: &TableCtx,
     pushed: &[RExpr],
     residual: &[RExpr],
-    group_cols: &[(usize, String)],
+    group_cols: &[GroupKey],
     specs: &[AggSpec],
     budget: usize,
     keep: Option<&[&str]>,
@@ -4143,16 +4252,16 @@ fn hash_aggregate_single_table(
         on_batch,
         |row| {
             key.clear();
-            for (ti, column) in group_cols {
-                encode_value(&mut key, col_value_ref(row, *ti, column));
+            for group in group_cols {
+                group.encode(row, &mut key)?;
             }
             let slot = match slots.get(key.as_slice()) {
                 Some(&slot) => slot,
                 None => {
                     let values: Vec<Value> = group_cols
                         .iter()
-                        .map(|(ti, column)| col_value(row, *ti, column))
-                        .collect();
+                        .map(|group| group.value(row))
+                        .collect::<Result<_>>()?;
                     let states: Vec<AggState> = specs.iter().map(AggState::new).collect();
                     bytes += key.len()
                         + size_of::<Vec<u8>>()
@@ -4369,8 +4478,8 @@ fn exec_single_table_aggregate(
             |row| {
                 let group_values: Vec<Value> = group_cols
                     .iter()
-                    .map(|(ti, column)| col_value(row, *ti, column))
-                    .collect();
+                    .map(|group| group.value(row))
+                    .collect::<Result<_>>()?;
                 let mut encoded_key = Vec::new();
                 for value in &group_values {
                     encode_value(&mut encoded_key, value);
@@ -4482,8 +4591,8 @@ fn exec_aggregate(
         }
         let key_vals: Vec<Value> = group_cols
             .iter()
-            .map(|(ti, c)| col_value(row, *ti, c))
-            .collect();
+            .map(|group| group.value(row))
+            .collect::<Result<_>>()?;
         let mut key = Vec::new();
         for v in &key_vals {
             encode_value(&mut key, v);
@@ -4506,11 +4615,7 @@ fn exec_aggregate(
             .map(|s| s.finish())
             .collect::<Result<_>>()?;
         if let Some(h) = &having_r {
-            let group_map: HashMap<(usize, String), Value> = group_cols
-                .iter()
-                .cloned()
-                .zip(key_vals.iter().cloned())
-                .collect();
+            let group_map = having_group_map(&group_cols, &key_vals);
             let empty_row: ExecRow = Vec::new();
             if !eval_ctx(&empty_row, h, Some((&group_map, &agg_vals)))?.is_true() {
                 continue;
@@ -5710,7 +5815,9 @@ fn exec_select_txn(txn: &mut Txn, statement: &SelectStmt) -> Result<QueryOutput>
                 columns.push(alias.clone().unwrap_or_else(|| col.column.clone()));
                 projection.push(col.column.clone());
             }
-            SelectItem::Aggregate { .. } => unreachable!("rejected above"),
+            SelectItem::DateTrunc { .. } | SelectItem::Aggregate { .. } => {
+                unreachable!("rejected above")
+            }
         }
     }
     let offset = limit_to_usize(statement.offset.as_ref()).unwrap_or(0);

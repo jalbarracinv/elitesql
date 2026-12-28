@@ -866,11 +866,20 @@ impl Parser {
                     distinct,
                     alias,
                 });
+            } else if self.peek_date_trunc() {
+                let (trunc, col) = self.parse_date_trunc()?;
+                self.check_no_arith()?;
+                let alias = if self.eat_kw("AS") {
+                    Some(self.ident("alias")?)
+                } else {
+                    None
+                };
+                projection.push(SelectItem::DateTrunc { trunc, col, alias });
             } else {
                 let col = self.parse_column_ref()?;
                 if self.peek().map(|t| &t.tok) == Some(&Tok::LParen) {
                     return Err(self.err_at(
-                        "functions are not supported in V1 (aggregates: COUNT, SUM, AVG, MIN, MAX)",
+                        "functions are not supported in V1 (aggregates: COUNT, SUM, AVG, MIN, MAX; with GROUP BY, date_trunc)",
                     ));
                 }
                 self.check_no_arith()?;
@@ -922,11 +931,27 @@ impl Parser {
         if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
             loop {
-                group_by.push(self.parse_column_ref()?);
+                group_by.push(if self.peek_date_trunc() {
+                    let (trunc, col) = self.parse_date_trunc()?;
+                    GroupItem::DateTrunc { trunc, col }
+                } else {
+                    let col = self.parse_column_ref()?;
+                    if self.is(&Tok::LParen) {
+                        return Err(self.err_at("GROUP BY only accepts columns and date_trunc"));
+                    }
+                    GroupItem::Column(col)
+                });
                 if !self.eat(&Tok::Comma) {
                     break;
                 }
             }
+        }
+        if group_by.is_empty()
+            && projection
+                .iter()
+                .any(|item| matches!(item, SelectItem::DateTrunc { .. }))
+        {
+            return Err(self.err_at("date_trunc in the SELECT list requires a GROUP BY"));
         }
         let having = if self.eat_kw("HAVING") {
             Some(self.parse_expr(0, true)?)
@@ -949,6 +974,11 @@ impl Parser {
                 if self.peek_agg_call().is_some() {
                     return Err(self.err_at(
                         "ORDER BY cannot use an aggregate call; give it an alias in SELECT and order by the alias",
+                    ));
+                }
+                if self.peek_date_trunc() {
+                    return Err(self.err_at(
+                        "ORDER BY cannot use date_trunc; give it an alias in SELECT and order by the alias",
                     ));
                 }
                 let col = self.parse_column_ref()?;
@@ -1056,6 +1086,40 @@ impl Parser {
         let col = self.parse_column_ref()?;
         self.expect(&Tok::RParen, "')'")?;
         Ok((func, Some(col), distinct))
+    }
+
+    fn peek_date_trunc(&self) -> bool {
+        self.is_kw("date_trunc") && self.peek2().map(|t| &t.tok) == Some(&Tok::LParen)
+    }
+
+    /// `date_trunc('unit', column [, 'offset'])`, with the cursor on the name.
+    fn parse_date_trunc(&mut self) -> Result<(DateTrunc, ColumnRef)> {
+        self.pos += 1;
+        self.expect(&Tok::LParen, "'('")?;
+        let unit = self.date_trunc_text("the unit as a string, such as 'month'")?;
+        self.expect(&Tok::Comma, "','")?;
+        let col = self.parse_column_ref()?;
+        let offset = if self.eat(&Tok::Comma) {
+            Some(self.date_trunc_text("the offset as a string, such as '-05:00'")?)
+        } else {
+            None
+        };
+        let trunc = DateTrunc::parse(&unit, offset.as_deref()).map_err(|m| self.err_at(&m))?;
+        self.expect(&Tok::RParen, "')'")?;
+        Ok((trunc, col))
+    }
+
+    fn date_trunc_text(&mut self, what: &str) -> Result<String> {
+        match self.next() {
+            Some(Lexed {
+                tok: Tok::Str(text),
+                ..
+            }) => Ok(text),
+            _ => {
+                self.pos = self.pos.saturating_sub(1);
+                Err(self.err_at(&format!("date_trunc expects {what}")))
+            }
+        }
     }
 
     fn parse_uint(&mut self, what: &str) -> Result<u64> {
@@ -1321,6 +1385,11 @@ impl Parser {
                 } else {
                     let col = self.parse_column_ref()?;
                     if self.peek().map(|t| &t.tok) == Some(&Tok::LParen) {
+                        if col.table.is_none() && col.column.eq_ignore_ascii_case("date_trunc") {
+                            return Err(self.err_at(
+                                "date_trunc is only supported in SELECT and GROUP BY; in WHERE, compare the column with a range (at >= '2026-01-01' AND at < '2026-02-01')",
+                            ));
+                        }
                         return Err(self.err_at("functions are not supported in V1"));
                     }
                     Ok(Operand::Col(col))

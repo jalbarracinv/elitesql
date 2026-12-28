@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+Group by month, week, day or hour inside a query.
+
+- SQL: `date_trunc('month', at, '-05:00')` in SELECT and GROUP BY, for
+  `timestamp` and `date` columns. Units from `minute` to `year`; the optional
+  fixed offset says where local days begin.
+- SQL: GROUP BY accepts the alias of a SELECT column.
+- A grouped query with ORDER BY on an alias no longer decodes every column of
+  the table.
+
 ## 0.2.0-beta.9 (`0.2.0b9` on PyPI) — 2026-12-26
 
 Faster updates of a row that changes often, and cheaper point reads. No client

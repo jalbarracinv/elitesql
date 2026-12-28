@@ -1,5 +1,7 @@
 //! AST for the deliberately small EliteSQL SQL dialect (V1 subset).
 
+pub(crate) use super::date_trunc::DateTrunc;
+
 #[derive(Debug, Clone)]
 pub(crate) enum Statement {
     CreateTable {
@@ -104,11 +106,21 @@ pub(crate) struct SelectStmt {
     pub from: TableRef,
     pub joins: Vec<Join>,
     pub where_clause: Option<Expr>,
-    pub group_by: Vec<ColumnRef>,
+    pub group_by: Vec<GroupItem>,
     pub having: Option<Expr>,
     pub order_by: Vec<OrderKey>,
     pub limit: Option<LimitValue>,
     pub offset: Option<LimitValue>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum GroupItem {
+    /// A column, or the alias of a SELECT item when no column has that name.
+    Column(ColumnRef),
+    DateTrunc {
+        trunc: DateTrunc,
+        col: ColumnRef,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -144,6 +156,12 @@ impl AggFunc {
 pub(crate) enum SelectItem {
     Star,
     Column {
+        col: ColumnRef,
+        alias: Option<String>,
+    },
+    /// `date_trunc(...)`; the parser only admits it next to a GROUP BY.
+    DateTrunc {
+        trunc: DateTrunc,
         col: ColumnRef,
         alias: Option<String>,
     },

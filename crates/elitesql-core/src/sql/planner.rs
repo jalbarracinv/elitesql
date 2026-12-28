@@ -681,7 +681,12 @@ pub(super) fn explain_select(db: &Db, stmt: &SelectStmt) -> Result<QueryOutput> 
                 aggregate
                     .group_cols
                     .iter()
-                    .map(|col| explain_col(&tables, col))
+                    .map(|key| {
+                        let col = explain_col(&tables, &key.col);
+                        key.trunc
+                            .as_ref()
+                            .map_or(col.clone(), |trunc| trunc.describe(&col))
+                    })
                     .collect::<Vec<_>>()
                     .join(", ")
             )

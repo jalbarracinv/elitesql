@@ -838,6 +838,34 @@ FROM sales s JOIN regions g ON g.name = s.region
 GROUP BY g.country
 ```
 
+### Grouping by month, week, day or hour
+
+`date_trunc('unit', column [, 'offset'])` gives the start of the period a
+`timestamp` or `date` falls in. Repeat the call in GROUP BY, or group by its
+alias:
+
+```sql
+SELECT date_trunc('month', at, '-05:00') AS month, count(*) AS n
+FROM mentions
+WHERE at >= '2026-01-01 05:00:00' AND at < '2027-01-01 05:00:00'
+GROUP BY month
+ORDER BY month
+```
+
+- Units: `minute`, `hour`, `day`, `week` (starts on Monday), `month`, `quarter`, `year`.
+- The optional offset says where days begin: `'-05:00'` means five hours behind
+  UTC. Without it, UTC. It is a fixed difference, so for a place with daylight
+  saving time group the two halves of the year apart; zone names
+  (`'America/Lima'`) are an error.
+- A `timestamp` gives the instant the period starts (`2026-02-01 05:00:00` UTC
+  for February with `'-05:00'`); a `date` gives a `date` and takes no offset.
+  NULL gives NULL.
+- The unit and the offset are written in the statement, not as parameters.
+- It works only in SELECT and GROUP BY of a grouped query. In WHERE use a range
+  on the column. Periods without rows do not appear.
+- GROUP BY also accepts the alias of a SELECT column. A table column with the
+  same name wins, as in PostgreSQL.
+
 NULL semantics (standard SQL):
 
 - `COUNT(*)` counts rows; `COUNT(col)` ignores NULLs.
@@ -1285,7 +1313,7 @@ All of this fails with a clear error, never with surprise behavior:
 | Nested aggregates | compute in the application |
 | Subqueries, CTEs (`WITH`), `UNION` | rewrite as separate queries |
 | `FULL OUTER JOIN`, `CROSS JOIN` | two queries + merge in the app |
-| Arithmetic outside `UPDATE SET`; arbitrary functions | compute in the application |
+| Arithmetic outside `UPDATE SET`; functions other than aggregates and `date_trunc` | compute in the application |
 | `LIKE`, `BETWEEN` | `BETWEEN` → `>= AND <=`; text search: `db.create_text_index` + `db.search_text` (BM25, Rust API/bindings; see [Full-text search](#full-text-search-bm25)) |
 | `DISTINCT` | deduplicate in the app |
 | `ALTER COLUMN` / `MODIFY` (type or nullability changes) | add the new column, copy with `UPDATE`, drop the old one |
