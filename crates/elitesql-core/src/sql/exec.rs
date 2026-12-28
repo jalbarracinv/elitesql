@@ -196,6 +196,7 @@ impl QueryCursor<'_> {
                 TableDriver::Empty
                 | TableDriver::Id(_)
                 | TableDriver::IdSet(_)
+                | TableDriver::Candidates { .. }
                 | TableDriver::Equality(..) => admission_bytes(self.db, AdmissionTier::Small),
                 TableDriver::Scan => self.db.memory_options().query_working_bytes,
             };
@@ -245,6 +246,15 @@ impl QueryCursor<'_> {
                 TableDriver::Id(_) => Ok(empty()),
                 TableDriver::IdSet(ids) => id_set_batch(
                     self.db,
+                    &self.snapshot,
+                    &self.table,
+                    ids,
+                    self.after_id.as_deref(),
+                    fetch,
+                    keep,
+                    false,
+                ),
+                TableDriver::Candidates { ids, .. } => self.db.rows_by_ids_at(
                     &self.snapshot,
                     &self.table,
                     ids,
@@ -584,7 +594,7 @@ impl<'a> GrowingReservation<'a> {
 fn single_table_driver_tier(table: &TableCtx, pushdown: &[RExpr]) -> AdmissionTier {
     match table_driver(table, 0, pushdown) {
         TableDriver::Empty | TableDriver::Id(_) => AdmissionTier::Small,
-        TableDriver::IdSet(_) => AdmissionTier::Medium,
+        TableDriver::IdSet(_) | TableDriver::Candidates { .. } => AdmissionTier::Medium,
         TableDriver::Equality(column, _) => {
             if table
                 .schema
@@ -988,12 +998,14 @@ fn execute_cursor_with<'db>(
     let batch_rows = memory
         .scan_batch_rows
         .min((memory.query_working_bytes / 1024).max(1));
+    let snapshot = db.snapshot();
+    let driver = open_driver(db, &snapshot, &tables[0], 0, &predicates)?;
     Ok(QueryCursor {
         _memory: None,
         db,
-        snapshot: db.snapshot(),
+        snapshot,
         table: stmt.from.name,
-        driver: table_driver(&tables[0], 0, &predicates),
+        driver,
         batch_rows,
         after_id: None,
         batch: Vec::new().into_iter(),
@@ -1780,7 +1792,8 @@ fn coerce_for_lookup(v: &Value, ty: ColumnType) -> Option<Value> {
 /// `table_driver`'s decision, the same one the batched paths and `EXPLAIN` use;
 /// this variant materializes the whole result for the callers that need it.
 fn fetch_table(db: &Db, ctx: &TableCtx, ti: usize, conjuncts: &[RExpr]) -> Result<Vec<Record>> {
-    let rows = match table_driver(ctx, ti, conjuncts) {
+    let snapshot = db.snapshot();
+    let rows = match open_driver(db, &snapshot, ctx, ti, conjuncts)? {
         TableDriver::Empty => Vec::new(),
         TableDriver::Id(id) => db
             .get_unbudgeted(&ctx.schema.name, &id)?
@@ -1798,6 +1811,26 @@ fn fetch_table(db: &Db, ctx: &TableCtx, ti: usize, conjuncts: &[RExpr]) -> Resul
                 }
             }
             rows
+        }
+        TableDriver::Candidates { ids, .. } => {
+            let mut rows = Vec::new();
+            let mut after: Option<String> = None;
+            loop {
+                let batch = db.rows_by_ids_at(
+                    &snapshot,
+                    &ctx.schema.name,
+                    &ids,
+                    after.as_deref(),
+                    db.memory_options().scan_batch_rows,
+                    None,
+                    true,
+                )?;
+                rows.extend(batch.ids.into_iter().zip(batch.rows));
+                match batch.next {
+                    Some(next) => after = Some(next),
+                    None => break rows,
+                }
+            }
         }
         TableDriver::Equality(column, key) => db
             .find_eq_unbudgeted(&ctx.schema.name, &column, &key)?
@@ -1838,7 +1871,7 @@ fn visit_rows_to_write(
         .scan_batch_rows
         .min((memory.query_working_bytes / 1024).max(1));
     let snapshot = db.snapshot();
-    let driver = table_driver(table, 0, conjuncts);
+    let driver = open_driver(db, &snapshot, table, 0, conjuncts)?;
     let filter = scan_filter_from(table, 0, conjuncts);
     let name = &table.schema.name;
     let mut emit = |id: String, record: Record| -> Result<()> {
@@ -1856,13 +1889,25 @@ fn visit_rows_to_write(
             }
             Ok(())
         }
-        TableDriver::IdSet(..) | TableDriver::Equality(..) | TableDriver::Scan => {
+        TableDriver::IdSet(..)
+        | TableDriver::Candidates { .. }
+        | TableDriver::Equality(..)
+        | TableDriver::Scan => {
             let mut after: Option<String> = None;
             loop {
                 crate::query_control::check_current()?;
                 let batch = match &driver {
                     TableDriver::IdSet(ids) => id_set_batch(
                         db,
+                        &snapshot,
+                        name,
+                        ids,
+                        after.as_deref(),
+                        batch_rows,
+                        None,
+                        true,
+                    )?,
+                    TableDriver::Candidates { ids, .. } => db.rows_by_ids_at(
                         &snapshot,
                         name,
                         ids,
@@ -2435,6 +2480,15 @@ fn driven_batch(
             keep,
             false,
         ),
+        TableDriver::Candidates { ids, .. } => db.rows_by_ids_at(
+            snapshot,
+            &table.schema.name,
+            ids,
+            after_id,
+            limit,
+            keep,
+            false,
+        ),
         TableDriver::Equality(column, value) => db.find_eq_batch_keep_unbudgeted(
             &table.schema.name,
             column,
@@ -2563,22 +2617,6 @@ fn exec_single_table_select_in(
         }
         ordered_fallback = true;
     }
-    if !ordered_fallback && pinned.is_none() {
-        if let Some(rows) = late_materialized_select(
-            db,
-            &tables[0],
-            &order_keys,
-            &extract,
-            keep.as_deref(),
-            pushed,
-            residual,
-            offset,
-            limit,
-            reservation,
-        )? {
-            return Ok(QueryOutput::Rows { columns, rows });
-        }
-    }
     let taken;
     let snapshot = match pinned {
         Some(snapshot) => snapshot,
@@ -2608,8 +2646,24 @@ fn exec_single_table_select_in(
     let driver = if ordered_fallback {
         TableDriver::Scan
     } else {
-        table_driver(&tables[0], 0, pushed)
+        open_driver(db, snapshot, &tables[0], 0, pushed)?
     };
+    if pinned.is_none() && matches!(driver, TableDriver::Equality(..)) {
+        if let Some(rows) = late_materialized_select(
+            db,
+            &tables[0],
+            &order_keys,
+            &extract,
+            keep.as_deref(),
+            pushed,
+            residual,
+            offset,
+            limit,
+            reservation,
+        )? {
+            return Ok(QueryOutput::Rows { columns, rows });
+        }
+    }
     let mut cursor: Option<String> = None;
     let mut sequence = 0u64;
     let mut skipped = 0usize;
@@ -3075,7 +3129,7 @@ fn visit_single_table_rows_measured(
     let batch_rows = memory
         .scan_batch_rows
         .min((memory.query_working_bytes / 1024).max(1));
-    let driver = table_driver(table, 0, pushed);
+    let driver = open_driver(db, snapshot, table, 0, pushed)?;
     let filter = scan_filter_from(table, 0, pushed);
     let single_row = driver_yields_at_most_one_row(table, &driver);
     let mut row: ExecRow = vec![None];
@@ -3148,7 +3202,7 @@ fn visit_table_records(
         .scan_batch_rows
         .min((memory.query_working_bytes / 1024).max(1));
     let snapshot = db.snapshot();
-    let driver = table_driver(table, ti, predicates);
+    let driver = open_driver(db, &snapshot, table, ti, predicates)?;
     let filter = scan_filter_from(table, ti, predicates);
     let at_most_one = driver_yields_at_most_one_row(table, &driver);
     let mut cursor: Option<String> = None;
@@ -3241,7 +3295,7 @@ fn exec_single_indexed_join_select(
         .scan_batch_rows
         .min((memory.query_working_bytes / 1024).max(1));
     let snapshot = db.snapshot();
-    let left_driver = table_driver(&tables[0], 0, &pushdown[0]);
+    let left_driver = open_driver(db, &snapshot, &tables[0], 0, &pushdown[0])?;
     let left_filter = scan_filter_from(&tables[0], 0, &pushdown[0]);
     let left_single_row = driver_yields_at_most_one_row(&tables[0], &left_driver);
     // A probe through a unique index (or the physical id) matches at most one
@@ -5597,7 +5651,8 @@ fn fetch_table_txn(
             Some(rows) => rows,
             None => txn.scan_unobserved(table)?,
         },
-        TableDriver::Scan => txn.scan_unobserved(table)?,
+        // Only `open_driver` makes candidates, and it reads committed state.
+        TableDriver::Candidates { .. } | TableDriver::Scan => txn.scan_unobserved(table)?,
     };
     let mut out = Vec::with_capacity(rows.len());
     for (id, record) in rows {

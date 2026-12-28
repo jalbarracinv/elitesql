@@ -588,6 +588,65 @@ pub(super) fn shared_scan_visit(
     }
 }
 
+/// One batch of the rows with these ids, sorted, as of `max_version`; see
+/// `Db::rows_by_ids_at`. Takes no lock when the read view covers the version.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn shared_rows_by_ids(
+    shared: &Shared,
+    table: &str,
+    max_version: u64,
+    ids: &[String],
+    after_id: Option<&str>,
+    limit: usize,
+    keep: Option<&[&str]>,
+    want_ids: bool,
+) -> Result<ScanBatch> {
+    let start = after_id.map_or(0, |after| ids.partition_point(|id| id.as_str() <= after));
+    let wanted = &ids[start..ids.len().min(start.saturating_add(limit.max(1)))];
+    let mut batch = ScanBatch {
+        rows: Vec::with_capacity(wanted.len()),
+        ids: Vec::with_capacity(if want_ids { wanted.len() } else { 0 }),
+        next: None,
+        handles: None,
+    };
+    if wanted.is_empty() {
+        return Ok(batch);
+    }
+    let ScanParts {
+        epoch,
+        implicit_id,
+        blobs,
+        projection,
+        directory,
+        all_readers,
+        ..
+    } = scan_parts(shared, table, max_version, None, keep)?;
+    let byte_budget = (shared.opts.memory.query_working_bytes / 2).max(1);
+    let mut retained_bytes = 0usize;
+    let mut key_buffer = Vec::new();
+    let mut view = directory.view(table, &mut key_buffer);
+    for id in wanted {
+        let entry = view
+            .newest(id, max_version)?
+            .filter(|entry| entry.version > epoch && !entry.is_tombstone());
+        if let Some(entry) = entry {
+            let mut record = read_record_kind_keep(&blobs, &all_readers, &entry.kind, &projection)?;
+            if implicit_id {
+                record.insert(ID_COLUMN, Value::Text(id.clone()));
+            }
+            if !record_fits_batch(&record, id, Some(byte_budget), &mut retained_bytes)? {
+                break;
+            }
+            batch.rows.push(record);
+            if want_ids {
+                batch.ids.push(id.clone());
+            }
+        }
+        batch.next = Some(id.clone());
+    }
+    Ok(batch)
+}
+
 /// A span of the id arena a batch packs its ids into.
 #[derive(Clone, Copy)]
 pub(crate) struct IdSpan {

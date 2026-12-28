@@ -256,6 +256,98 @@ pub(super) struct SecIdxView {
 }
 
 impl SecIdxView {
+    /// Entries of the index, counting a row once per run that mentions it:
+    /// close to the rows of the table, which has no count of its own.
+    pub(super) fn approximate_entries(&self) -> usize {
+        // A map's length is its distinct values, each with any number of rows.
+        let rows = |map: &IdMap| map.iter().map(|(_, ids)| ids.len()).sum::<usize>();
+        let overlay = rows(&self.delta) + self.frozen.as_ref().map_or(0, |f| rows(&f.delta));
+        let runs: u64 = self.runs.iter().map(|run| run.index.entry_count()).sum();
+        usize::try_from(runs)
+            .unwrap_or(usize::MAX)
+            .saturating_add(overlay)
+    }
+
+    /// Every id that may hold a value whose encoded key lies in
+    /// `[lo, hi]`, unsorted and with repeats, or `None` once there are more
+    /// than `cap`.
+    ///
+    /// The merge of runs and overlays that decides whether an entry still
+    /// stands is left out on purpose: an entry a later one removed only adds
+    /// a candidate, and the caller checks each candidate's row anyway.
+    pub(super) fn range_candidates(
+        &self,
+        lo: Option<&[u8]>,
+        hi: Option<&[u8]>,
+        tag: u8,
+        cap: usize,
+    ) -> Result<Option<Vec<String>>> {
+        // Values of one type share the first byte of their key, so an open
+        // end stops where that byte changes.
+        let only_tag = [tag];
+        let start = lo.unwrap_or(&only_tag);
+        let mut from = vec![SECONDARY_ENTRY_TAG];
+        from.extend_from_slice(start);
+        let mut past = vec![SECONDARY_ENTRY_TAG];
+        match hi {
+            // Entries of `hi` itself continue with the pair separator 0xff.
+            Some(hi) => {
+                past.extend_from_slice(hi);
+                past.extend_from_slice(&[0xff, 0xff]);
+            }
+            None => past.push(tag + 1),
+        }
+        let estimate: u64 = self
+            .runs
+            .iter()
+            .map(|run| run.index.estimate_between(&from, &past))
+            .sum();
+        if estimate > (cap as u64).saturating_mul(2) {
+            return Ok(None);
+        }
+        let control = crate::QueryControl::current();
+        let mut out = Vec::new();
+        for run in self.runs.iter() {
+            let mut cursor = run
+                .index
+                .prefix_cursor_after(&[SECONDARY_ENTRY_TAG], Some(&from));
+            while let Some((pair, operation)) = cursor.next()? {
+                if pair >= past.as_slice() {
+                    break;
+                }
+                if out.len().is_multiple_of(1024) {
+                    if let Some(control) = &control {
+                        control.check()?;
+                    }
+                }
+                if decode_secondary_operation(operation)?.1 != SECONDARY_ADD {
+                    continue;
+                }
+                if out.len() == cap {
+                    return Ok(None);
+                }
+                out.push(secondary_pair_parts(pair)?.1.to_owned());
+            }
+        }
+        for overlay in self
+            .frozen
+            .iter()
+            .map(|frozen| &frozen.delta)
+            .chain([&self.delta])
+        {
+            for (key, ids) in overlay.range_from(start, true) {
+                if hi.map_or(key.first() != Some(&tag), |hi| key.as_slice() > hi) {
+                    break;
+                }
+                if out.len() + ids.len() > cap {
+                    return Ok(None);
+                }
+                out.extend(ids.iter().cloned());
+            }
+        }
+        Ok(Some(out))
+    }
+
     /// `SecIdx::ids_batch_into` over the view.
     pub(super) fn ids_batch_into(
         &self,

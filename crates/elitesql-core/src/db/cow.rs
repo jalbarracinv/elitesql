@@ -45,7 +45,6 @@ impl<K, V> Default for CowMap<K, V> {
 }
 
 impl<K: Ord + Clone, V: Clone> CowMap<K, V> {
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.len
     }
@@ -248,7 +247,6 @@ impl<T> Default for CowSet<T> {
 }
 
 impl<T: Ord + Clone> CowSet<T> {
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.0.len()
     }

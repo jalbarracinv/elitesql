@@ -335,11 +335,11 @@ machines writing the same directory is not the ownership model.
 | `vector(N)` | string containing a JSON array of N numbers | `'[0.12, -0.5, 0.33]'` |
 | null | `NULL` | `NULL` |
 
-`date`, `time` and `timestamp` literals are truly validated: `'2026-02-30'` or `'25:00:00'` fail with a clear error. In WHERE, a string coerces automatically against date/time/timestamp columns: `WHERE day >= '2026-01-01'` or `WHERE at < '2026-08-07 18:00:00'` work without any cast syntax (and through indexes too).
+`date`, `time` and `timestamp` literals are truly validated: `'2026-02-30'` or `'25:00:00'` fail with a clear error. In WHERE, a string coerces automatically against date/time/timestamp columns: `WHERE day >= '2026-01-01'` or `WHERE at < '2026-08-07 18:00:00'` work without any cast syntax (and through [indexes](#how-the-planner-decides) too).
 
 About `timestamp` (EliteSQL's "datetime"): it represents an instant in UTC microseconds. The literal accepts a space or `T` separator, an optional `Z` suffix, and a date-only form (`'2026-08-08'` = midnight UTC). There are no timezone offsets (`+05:00`): the engine stores instants; timezone presentation belongs to the application.
 
-**Date differences**: computed in the application, and the representation makes them trivial — `date` is days since epoch, so subtracting two `Value::Date` values gives the difference in days directly (the engine already resolved leap years when parsing); `time` and `timestamp` subtract in microseconds. Inside a query, express "last N days" or "between dates" as ranges, which also use indexes:
+**Date differences**: computed in the application, and the representation makes them trivial — `date` is days since epoch, so subtracting two `Value::Date` values gives the difference in days directly (the engine already resolved leap years when parsing); `time` and `timestamp` subtract in microseconds. Inside a query, express "last N days" or "between dates" as ranges, which also use indexes when they cover a small part of the table:
 
 ```sql
 SELECT * FROM orders WHERE order_date >= '2026-07-08'                      -- bound computed by the app
@@ -1257,11 +1257,18 @@ Heuristic, no cost model:
 1. `WHERE id = '...'` → direct point lookup; `WHERE id IN (...)` → one point
    lookup per listed id (`POINT LOOKUPS` in `EXPLAIN`).
 2. Equality on an indexed column → index lookup.
-3. Any other filter → full scan + filter. `UPDATE` and `DELETE` stream the
+3. Range (`>`, `>=`, `<`, `<=`) on an indexed `int`, `timestamp`, `date` or
+   `time` column → only the rows in the range, when they are at most a quarter
+   of the table (`INDEX RANGE` in `EXPLAIN`). A wider range reads the whole
+   table, which is faster by then. With an equality on another indexed column,
+   the one that matches fewer rows is used. Tables under some 500 rows, `text`
+   and `float` columns, composite indexes and statements inside an explicit
+   transaction do not use ranges.
+4. Any other filter → full scan + filter. `UPDATE` and `DELETE` stream the
    scan in bounded batches; only the rows they change are held, by their
    transaction.
-4. Single-table filters are pushed **below** the join.
-5. Joins: when the new side has a useful equality index (including `id`), bounded index probes; otherwise a partitioned Grace Hash Join using the query spill budget.
+5. Single-table filters are pushed **below** the join.
+6. Joins: when the new side has a useful equality index (including `id`), bounded index probes; otherwise a partitioned Grace Hash Join using the query spill budget.
 
 Practical rule: **index your join columns** (`orders.user_id`) and your frequent lookup columns.
 
@@ -1285,7 +1292,7 @@ JOIN INNER (index nested-loop)
     filter: o.total > 100
 ```
 
-Because planning is static and carries no estimates, the plan is not a prediction: the executor reads its access path and join strategy from the same functions EXPLAIN does. There are no row-count guesses to be wrong, and no `EXPLAIN ANALYZE` to contrast them with.
+The plan is not a prediction: the executor reads its access path and join strategy from the same functions EXPLAIN does. Only `INDEX RANGE` depends on the data, so the same query may use the index for one week and scan for a year; its number of candidate rows is counted in the index when the statement opens, not estimated.
 
 The line that matters most is the access path, because the gap between them is five orders of magnitude (see [Reference performance](#reference-performance)):
 
@@ -1293,6 +1300,7 @@ The line that matters most is the access path, because the gap between them is f
 |---|---|
 | `POINT LOOKUP t.id = '...'` | direct fetch by primary key |
 | `INDEX LOOKUP t.col = v` | secondary index on `col` |
+| `INDEX RANGE t.col (N candidate rows)` | the `N` rows whose `col` is in the range, found in its secondary index; the filters are checked on each |
 | `INDEX PROBE t.col = u.other` | per-row index probe, the inner side of an index nested-loop join |
 | `SCAN t` | full scan |
 | `SCAN t (equality col = v, no index)` | equality with **no index**: still a full scan — the one to go index |

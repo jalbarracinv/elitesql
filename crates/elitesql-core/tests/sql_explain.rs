@@ -1,6 +1,7 @@
 //! EXPLAIN: the plan the executor will actually run.
 //!
-//! Planning is static and estimate-free, so these assertions pin exact text.
+//! On tables this small planning never looks at the data, so these assertions
+//! pin exact text (`sql_range_index` covers the part that does).
 //! If a plan line changes, either the planner changed or EXPLAIN drifted from
 //! it — both are worth a failing test.
 

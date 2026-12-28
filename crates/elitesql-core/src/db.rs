@@ -2787,6 +2787,19 @@ const TEXT_COLLECT_MAX_POSTINGS: usize = 32_768;
 /// so a step only bounds the ids buffered at once.
 const INDEX_SNAPSHOT_CHUNK_IDS: usize = 512;
 
+/// A range on an indexed column drives a statement when it reaches at most
+/// one row in this many; past that, reading the whole table costs less than
+/// looking each row up.
+const RANGE_MAX_FRACTION: usize = 4;
+/// Below this many rows a scan is immediate and an index saves nothing.
+const RANGE_MIN_ENTRIES: usize = 512;
+/// An equality on another index that matches fewer rows than this is used
+/// without measuring the range.
+const RANGE_RIVAL_ROWS: usize = 256;
+/// Share of the query's working memory the ids of a range may take: a
+/// quarter, at some 64 bytes per id.
+const RANGE_BYTES_PER_ID: usize = 4 * 64;
+
 /// Every id that may hold `column = value` at `version`: the current members
 /// of the column's secondary index plus the rows changed after `version`.
 /// `None` without such an index, or when the change log no longer reaches
@@ -9521,6 +9534,114 @@ impl Db {
             keep,
             want_ids,
             false,
+        )
+    }
+
+    /// The rows a range on an indexed column can match, as physical ids sorted
+    /// and distinct, or `None` when the table is better read whole.
+    ///
+    /// The answer is a superset: the caller still evaluates every predicate
+    /// on each row, at its own snapshot. It holds every id the index gives
+    /// for the range in the newest state, plus every row changed after the
+    /// snapshot, whose older value the index may no longer know.
+    ///
+    /// `rival` is an equality on another indexed column that could drive the
+    /// statement instead; the range is preferred only if it reaches fewer rows.
+    pub(crate) fn range_candidates_at(
+        &self,
+        snapshot: &Snapshot,
+        table: &str,
+        column: &str,
+        lo: Option<&Value>,
+        hi: Option<&Value>,
+        rival: Option<(&str, &Value)>,
+    ) -> Result<Option<Vec<String>>> {
+        self.validate_snapshot_owner(snapshot)?;
+        let Some(view) = view_covering(&self.shared, snapshot.version) else {
+            return Ok(None);
+        };
+        let Some(index) = view
+            .secondary
+            .get(&single_secondary_index_key(table, column))
+        else {
+            return Ok(None);
+        };
+        let rival = match rival {
+            Some((column, value)) => {
+                let Some(index) = view
+                    .secondary
+                    .get(&single_secondary_index_key(table, column))
+                else {
+                    return Ok(None);
+                };
+                let key = index_key(value);
+                let mut ids = IdBatch::default();
+                // A selective equality wins without looking at the range.
+                index.ids_batch_into(&key, None, RANGE_RIVAL_ROWS, &mut ids)?;
+                if ids.len() < RANGE_RIVAL_ROWS {
+                    return Ok(None);
+                }
+                Some((index, key))
+            }
+            None => None,
+        };
+        let entries = index.approximate_entries();
+        if entries < RANGE_MIN_ENTRIES {
+            return Ok(None);
+        }
+        // The ids are held for the whole statement, outside its measured
+        // batches, so they get a bounded share of its memory.
+        let cap = (entries / RANGE_MAX_FRACTION)
+            .min(self.shared.opts.memory.query_working_bytes / RANGE_BYTES_PER_ID);
+        let (lo, hi) = (lo.map(index_key), hi.map(index_key));
+        let Some(tag) = lo.as_ref().or(hi.as_ref()).and_then(|key| key.first()) else {
+            return Ok(None);
+        };
+        let Some(mut ids) = index.range_candidates(lo.as_deref(), hi.as_deref(), *tag, cap)? else {
+            return Ok(None);
+        };
+        if view.version != snapshot.version {
+            let Some(changed) = view.change_tail.changed_after(table, snapshot.version) else {
+                return Ok(None);
+            };
+            ids.extend(changed.into_iter().map(str::to_owned));
+        }
+        ids.sort_unstable();
+        ids.dedup();
+        if let Some((index, key)) = rival {
+            let mut equal = IdBatch::default();
+            index.ids_batch_into(&key, None, ids.len() + 1, &mut equal)?;
+            if equal.len() <= ids.len() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(ids))
+    }
+
+    /// One batch of the given rows as of `snapshot`: the next `limit` ids
+    /// after `after_id`, those that exist then. `next` advances over ids with
+    /// no visible row too, so a run of them does not end the iteration.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rows_by_ids_at(
+        &self,
+        snapshot: &Snapshot,
+        table: &str,
+        ids: &[String],
+        after_id: Option<&str>,
+        limit: usize,
+        keep: Option<&[&str]>,
+        want_ids: bool,
+    ) -> Result<ScanBatch> {
+        self.validate_snapshot_owner(snapshot)?;
+        reads::shared_rows_by_ids(
+            &self.shared,
+            table,
+            snapshot.version,
+            ids,
+            after_id,
+            limit,
+            keep,
+            want_ids,
         )
     }
 

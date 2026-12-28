@@ -3,7 +3,7 @@ use super::*;
 
 /// How a table's rows are produced. This is the whole access-path decision:
 /// every read path (batched SELECT, joins, UPDATE/DELETE) and `EXPLAIN` derive
-/// it from `table_driver`, so what EXPLAIN prints is what the executor runs.
+/// it from `table_driver` and `open_driver`, so what EXPLAIN prints is what the executor runs.
 pub(super) enum TableDriver {
     /// The predicate cannot match any row, so nothing is read at all.
     Empty,
@@ -12,6 +12,13 @@ pub(super) enum TableDriver {
     /// distinct so batches resume by id like a scan.
     IdSet(Vec<String>),
     Equality(String, Value),
+    /// The rows a range on an indexed column can match (`open_driver`), sorted
+    /// and distinct: looked up like `IdSet`, and re-checked like a scan. Keeps
+    /// the column for `EXPLAIN`.
+    Candidates {
+        column: String,
+        ids: Vec<String>,
+    },
     Scan,
 }
 
@@ -143,6 +150,116 @@ fn secondary_order_matches_sql(schema: &TableSchema, column: &str, spec: SortSpe
         Some(ColumnType::Text) => spec.collation == Collation::Binary,
         _ => false,
     }
+}
+
+/// The bounds the conjuncts put on one indexed column, both inclusive.
+struct RangeBounds {
+    column: String,
+    lo: Option<Value>,
+    hi: Option<Value>,
+}
+
+/// The range that could drive the statement: the bounds of an indexed column,
+/// one closed on both ends before one open. Only types whose index keys have
+/// a fixed length and sort like SQL compares them.
+///
+/// `<` and `<=` are not told apart, nor are `>` and `>=`: the range only
+/// chooses candidates and every row is checked against the real predicate.
+fn range_bounds(table: &TableCtx, ti: usize, predicates: &[RExpr]) -> Option<RangeBounds> {
+    let mut found: Vec<RangeBounds> = Vec::new();
+    for predicate in predicates {
+        let RExpr::Cmp { left, op, right } = predicate else {
+            continue;
+        };
+        let (column, value, flipped) = match (left, right) {
+            (RVal::Col(index, column), RVal::Val(value)) if *index == ti => (column, value, false),
+            (RVal::Val(value), RVal::Col(index, column)) if *index == ti => (column, value, true),
+            _ => continue,
+        };
+        let from_below = match (op, flipped) {
+            (CmpOp::Gt | CmpOp::Ge, false) | (CmpOp::Lt | CmpOp::Le, true) => true,
+            (CmpOp::Lt | CmpOp::Le, false) | (CmpOp::Gt | CmpOp::Ge, true) => false,
+            _ => continue,
+        };
+        let Some(ty) = table.schema.column(column).map(|column| column.ty) else {
+            continue;
+        };
+        if value.is_null()
+            || !matches!(
+                ty,
+                ColumnType::Int64 | ColumnType::Timestamp | ColumnType::Date | ColumnType::Time
+            )
+            || !has_secondary_index(table, column)
+        {
+            continue;
+        }
+        // The key must be written as the column's own type; a bound that has
+        // no exact equivalent there (`n > 5.5`) is left to the filter.
+        let Some(value) = coerce_for_lookup(value, ty).filter(|value| value.matches(ty)) else {
+            continue;
+        };
+        let at = found
+            .iter()
+            .position(|bounds| bounds.column == *column)
+            .unwrap_or_else(|| {
+                found.push(RangeBounds {
+                    column: column.clone(),
+                    lo: None,
+                    hi: None,
+                });
+                found.len() - 1
+            });
+        let bounds = &mut found[at];
+        // Two bounds on the same side: any of them is a correct limit.
+        if from_below {
+            bounds.lo.get_or_insert(value);
+        } else {
+            bounds.hi.get_or_insert(value);
+        }
+    }
+    let closed = found
+        .iter()
+        .position(|bounds| bounds.lo.is_some() && bounds.hi.is_some())
+        .unwrap_or(0);
+    (closed < found.len()).then(|| found.swap_remove(closed))
+}
+
+/// `table_driver`, letting a range on an indexed column take the place of a
+/// scan, or of an equality that matches more rows. It is the one part of the
+/// plan that looks at the data, so it is decided when the statement opens, at
+/// the snapshot it reads.
+pub(super) fn open_driver(
+    db: &Db,
+    snapshot: &Snapshot,
+    table: &TableCtx,
+    ti: usize,
+    predicates: &[RExpr],
+) -> Result<TableDriver> {
+    let driver = table_driver(table, ti, predicates);
+    let rival = match &driver {
+        TableDriver::Scan => None,
+        // Without an index the equality is a filter over a scan.
+        TableDriver::Equality(column, _) if !has_secondary_index(table, column) => None,
+        TableDriver::Equality(column, value) if !driver_yields_at_most_one_row(table, &driver) => {
+            Some((column.as_str(), value))
+        }
+        _ => return Ok(driver),
+    };
+    let Some(RangeBounds { column, lo, hi }) = range_bounds(table, ti, predicates) else {
+        return Ok(driver);
+    };
+    let ids = db.range_candidates_at(
+        snapshot,
+        &table.schema.name,
+        &column,
+        lo.as_ref(),
+        hi.as_ref(),
+        rival,
+    )?;
+    Ok(match ids {
+        Some(ids) => TableDriver::Candidates { column, ids },
+        None => driver,
+    })
 }
 
 pub(super) fn table_driver(table: &TableCtx, ti: usize, predicates: &[RExpr]) -> TableDriver {
@@ -288,7 +405,7 @@ fn physical_ids(table: &TableCtx, list: &[Value]) -> Option<Vec<String>> {
 pub(super) fn driver_yields_at_most_one_row(table: &TableCtx, driver: &TableDriver) -> bool {
     match driver {
         TableDriver::Empty | TableDriver::Id(_) => true,
-        TableDriver::IdSet(ids) => ids.len() <= 1,
+        TableDriver::IdSet(ids) | TableDriver::Candidates { ids, .. } => ids.len() <= 1,
         TableDriver::Equality(column, _) => table
             .schema
             .indexes
@@ -456,15 +573,21 @@ impl PlanBuilder {
 /// The access path `table_driver` picked, named after the mechanism the storage
 /// layer will actually use.
 fn explain_access(
+    db: &Db,
     plan: &mut PlanBuilder,
     depth: usize,
     tables: &[TableCtx],
     ti: usize,
     pushed: &[RExpr],
-) {
+) -> Result<()> {
     let table = &tables[ti];
     let label = &table.label;
-    let (driver, driving) = table_driver_at(table, ti, pushed);
+    let (planned, driving) = table_driver_at(table, ti, pushed);
+    let opened = open_driver(db, &db.snapshot(), table, ti, pushed)?;
+    let (driver, driving) = match opened {
+        TableDriver::Candidates { .. } => (opened, None),
+        _ => (planned, driving),
+    };
     let empty = matches!(driver, TableDriver::Empty);
     let line = match driver {
         TableDriver::Empty => {
@@ -481,12 +604,18 @@ fn explain_access(
             "SCAN {label}  (equality {column} = {}, no index)",
             explain_value(&value)
         ),
+        TableDriver::Candidates { column, ids } => {
+            format!(
+                "INDEX RANGE {label}.{column}  ({} candidate rows)",
+                ids.len()
+            )
+        }
         TableDriver::Scan => format!("SCAN {label}"),
     };
     plan.line(depth, line);
     // Nothing is read on the empty path, so nothing is filtered either.
     if empty {
-        return;
+        return Ok(());
     }
     let remaining: Vec<RExpr> = pushed
         .iter()
@@ -495,11 +624,14 @@ fn explain_access(
         .map(|(_, predicate)| predicate.clone())
         .collect();
     plan.filters(depth + 1, tables, &remaining);
+    Ok(())
 }
 
 /// Emits the left-deep join tree with the outermost (last) join at the root.
 /// `joins` is how many of `stmt.joins` this subtree covers.
+#[allow(clippy::too_many_arguments)]
 fn explain_join_tree(
+    db: &Db,
     plan: &mut PlanBuilder,
     depth: usize,
     stmt: &SelectStmt,
@@ -509,7 +641,7 @@ fn explain_join_tree(
     streamed: bool,
 ) -> Result<()> {
     let Some(index) = joins.checked_sub(1) else {
-        explain_access(plan, depth, tables, 0, &pushdown[0]);
+        explain_access(db, plan, depth, tables, 0, &pushdown[0])?;
         return Ok(());
     };
     let join = &stmt.joins[index];
@@ -548,7 +680,7 @@ fn explain_join_tree(
     if index_loop && streamed {
         plan.line(depth + 1, "streamed: no joined rows are materialized");
     }
-    explain_join_tree(plan, depth + 1, stmt, tables, pushdown, index, streamed)?;
+    explain_join_tree(db, plan, depth + 1, stmt, tables, pushdown, index, streamed)?;
     if index_loop {
         let probe = if fresh.1 == ID_COLUMN && tables[new_ti].schema.has_implicit_id() {
             format!(
@@ -566,7 +698,7 @@ fn explain_join_tree(
         plan.line(depth + 1, probe);
         plan.filters(depth + 2, tables, &pushdown[new_ti]);
     } else {
-        explain_access(plan, depth + 1, tables, new_ti, &pushdown[new_ti]);
+        explain_access(db, plan, depth + 1, tables, new_ti, &pushdown[new_ti])?;
     }
     Ok(())
 }
@@ -726,6 +858,7 @@ pub(super) fn explain_select(db: &Db, stmt: &SelectStmt) -> Result<QueryOutput> 
         );
     } else {
         explain_join_tree(
+            db,
             &mut plan,
             depth,
             stmt,

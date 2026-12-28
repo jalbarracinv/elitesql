@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0-beta.11 (`0.2.0b11` on PyPI) — 2026-12-28
+
+Ranges on an indexed column read only the rows they reach. No client change is
+needed, and the file format is the same.
+
+- SQL: `>`, `>=`, `<` and `<=` on an indexed `int`, `timestamp`, `date` or
+  `time` column use the index when the range covers at most a quarter of the
+  table, in SELECT, joins, UPDATE and DELETE outside an explicit transaction.
+  Counting 0.3% of 40,000 rows goes from 5 ms to 0.1 ms. Wider ranges read the
+  whole table as before.
+- `EXPLAIN` prints it as `INDEX RANGE t.col  (N candidate rows)`.
+- The manual said ranges already used indexes; they did not until now.
+
 ## 0.2.0-beta.10 (`0.2.0b10` on PyPI) — 2026-12-27
 
 Group by month, week, day or hour inside a query. No client change is needed,

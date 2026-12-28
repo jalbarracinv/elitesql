@@ -358,6 +358,23 @@ impl PagedIndex {
         Ok(())
     }
 
+    pub(crate) fn entry_count(&self) -> u64 {
+        self.entry_count
+    }
+
+    /// About how many entries have keys in `[from, to)`, read from the page
+    /// directory alone. Off by at most the entries of the two border pages
+    /// plus how unevenly the pages are filled.
+    pub(crate) fn estimate_between(&self, from: &[u8], to: &[u8]) -> u64 {
+        let pages = self.last_key_spans.len() as u64;
+        if pages == 0 {
+            return 0;
+        }
+        let first = self.first_page_for(from, false) as u64;
+        let last = self.first_page_for(to, false) as u64;
+        self.entry_count.saturating_mul(last.saturating_sub(first)) / pages
+    }
+
     pub(crate) fn dump_version(&self) -> u64 {
         self.dump_version
     }
