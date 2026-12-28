@@ -1,8 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.0-beta.10 (`0.2.0b10` on PyPI) — 2026-12-27
 
-Group by month, week, day or hour inside a query.
+Group by month, week, day or hour inside a query. No client change is needed,
+and the file format is the same.
 
 - SQL: `date_trunc('month', at, '-05:00')` in SELECT and GROUP BY, for
   `timestamp` and `date` columns. Units from `minute` to `year`; the optional
