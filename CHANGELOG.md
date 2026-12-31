@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0-beta.13 (`0.2.0b13` on PyPI) — 2026-12-31
 
 `IN` lists on an indexed column read only the rows they name. No client change
 is needed, results are the same, and so is the file format.

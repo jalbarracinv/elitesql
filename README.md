@@ -4,7 +4,7 @@
 
 # EliteSQL
 
-> **Beta release `0.2.0-beta.12` (`0.2.0b12` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: queries that read a whole table take about 60% of the time. Minor API refinements may still occur before 1.0.
+> **Beta release `0.2.0-beta.13` (`0.2.0b13` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: queries that read a whole table take about 60% of the time. Minor API refinements may still occur before 1.0.
 
 > **A tiny operational database for AI-native apps.**
 > Records, SQL, concurrent durable transactions, BM25, and native HNSW in one `pip install`.
@@ -81,6 +81,7 @@ db = EliteSQL("app.esql")
 | Beta 0.2.0-beta.10 | `date_trunc` in SELECT and GROUP BY, GROUP BY by alias | Complete |
 | Beta 0.2.0-beta.11 | Ranges on an indexed `int`, `timestamp`, `date` or `time` column use the index | Complete |
 | Beta 0.2.0-beta.12 | Cheaper whole-table reads | Complete |
+| Beta 0.2.0-beta.13 | `IN` lists use the index | Complete |
 
 Verification covers Rust and doc tests (MVCC, recovery, sorted bulk loading, bounded-memory execution,
 compaction, salvage, backup/restore, randomized model, SQL and parameter suites,
