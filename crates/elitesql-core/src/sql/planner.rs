@@ -1,5 +1,6 @@
 //! SQL planner implementation shared by execution and its tests.
 use super::*;
+use crate::db::IndexReach;
 
 /// How a table's rows are produced. This is the whole access-path decision:
 /// every read path (batched SELECT, joins, UPDATE/DELETE) and `EXPLAIN` derive
@@ -12,11 +13,13 @@ pub(super) enum TableDriver {
     /// distinct so batches resume by id like a scan.
     IdSet(Vec<String>),
     Equality(String, Value),
-    /// The rows a range on an indexed column can match (`open_driver`), sorted
-    /// and distinct: looked up like `IdSet`, and re-checked like a scan. Keeps
-    /// the column for `EXPLAIN`.
+    /// The rows a range or an `IN` list on an indexed column can match
+    /// (`open_driver`), sorted and distinct: looked up like `IdSet`, and
+    /// re-checked like a scan. Keeps the column for `EXPLAIN`, and how many
+    /// values the list had.
     Candidates {
         column: String,
+        listed: Option<usize>,
         ids: Vec<String>,
     },
     Scan,
@@ -152,6 +155,54 @@ fn secondary_order_matches_sql(schema: &TableSchema, column: &str, spec: SortSpe
     }
 }
 
+/// The `IN` lists on indexed columns that could drive the statement. A list
+/// with a value the index cannot look up exactly as the predicate compares it
+/// (`5.5` in an integer column, or one of another type, which is an error on
+/// the row that meets it) is left to the filter. NULL never matches.
+fn indexed_lists(table: &TableCtx, ti: usize, predicates: &[RExpr]) -> Vec<IndexReach> {
+    let mut found = Vec::new();
+    for predicate in predicates {
+        let RExpr::InList {
+            col: (index, column),
+            list,
+            negated: false,
+            ..
+        } = predicate
+        else {
+            continue;
+        };
+        let Some(ty) = table.schema.column(column).map(|column| column.ty) else {
+            continue;
+        };
+        if *index != ti
+            || !matches!(
+                ty,
+                ColumnType::Int64
+                    | ColumnType::Text
+                    | ColumnType::Bool
+                    | ColumnType::Timestamp
+                    | ColumnType::Date
+                    | ColumnType::Time
+            )
+            || !has_secondary_index(table, column)
+        {
+            continue;
+        }
+        let values: Option<Vec<Value>> = list
+            .iter()
+            .filter(|value| !value.is_null())
+            .map(|value| coerce_for_lookup(value, ty).filter(|value| value.matches(ty)))
+            .collect();
+        if let Some(values) = values {
+            found.push(IndexReach::Values {
+                column: column.clone(),
+                values,
+            });
+        }
+    }
+    found
+}
+
 /// The bounds the conjuncts put on one indexed column, both inclusive.
 struct RangeBounds {
     column: String,
@@ -224,8 +275,8 @@ fn range_bounds(table: &TableCtx, ti: usize, predicates: &[RExpr]) -> Option<Ran
     (closed < found.len()).then(|| found.swap_remove(closed))
 }
 
-/// `table_driver`, letting a range on an indexed column take the place of a
-/// scan, or of an equality that matches more rows. It is the one part of the
+/// `table_driver`, letting a range or an `IN` list on an indexed column take
+/// the place of a scan, or of an equality that matches more rows. It is the one part of the
 /// plan that looks at the data, so it is decided when the statement opens, at
 /// the snapshot it reads.
 pub(super) fn open_driver(
@@ -245,19 +296,29 @@ pub(super) fn open_driver(
         }
         _ => return Ok(driver),
     };
-    let Some(RangeBounds { column, lo, hi }) = range_bounds(table, ti, predicates) else {
+    // The shortest list first: it is the likeliest to be the narrowest, and
+    // the others then stop as soon as they reach as many rows.
+    let mut reaches = indexed_lists(table, ti, predicates);
+    reaches.sort_by_key(|reach| match reach {
+        IndexReach::Values { values, .. } => values.len(),
+        IndexReach::Range { .. } => usize::MAX,
+    });
+    if let Some(RangeBounds { column, lo, hi }) = range_bounds(table, ti, predicates) {
+        reaches.push(IndexReach::Range { column, lo, hi });
+    }
+    if reaches.is_empty() {
         return Ok(driver);
-    };
-    let ids = db.range_candidates_at(
-        snapshot,
-        &table.schema.name,
-        &column,
-        lo.as_ref(),
-        hi.as_ref(),
-        rival,
-    )?;
-    Ok(match ids {
-        Some(ids) => TableDriver::Candidates { column, ids },
+    }
+    let found = db.index_candidates_at(snapshot, &table.schema.name, &reaches, rival)?;
+    Ok(match found {
+        Some((position, ids)) => TableDriver::Candidates {
+            column: reaches[position].column().to_owned(),
+            listed: match &reaches[position] {
+                IndexReach::Values { values, .. } => Some(values.len()),
+                IndexReach::Range { .. } => None,
+            },
+            ids,
+        },
         None => driver,
     })
 }
@@ -280,6 +341,7 @@ pub(super) fn table_driver_at(
             col: (index, column),
             list,
             negated: false,
+            ..
         } = predicate
         {
             if *index == ti && column == ID_COLUMN && best.is_none() {
@@ -507,7 +569,9 @@ pub(super) fn explain_expr(tables: &[TableCtx], aggs: &[String], expr: &RExpr) -
             explain_col(tables, col),
             if *negated { "NOT " } else { "" }
         ),
-        RExpr::InList { col, list, negated } => format!(
+        RExpr::InList {
+            col, list, negated, ..
+        } => format!(
             "{} {}IN ({})",
             explain_col(tables, col),
             if *negated { "NOT " } else { "" },
@@ -604,7 +668,15 @@ fn explain_access(
             "SCAN {label}  (equality {column} = {}, no index)",
             explain_value(&value)
         ),
-        TableDriver::Candidates { column, ids } => {
+        TableDriver::Candidates {
+            column,
+            listed: Some(listed),
+            ids,
+        } => format!(
+            "INDEX LOOKUPS {label}.{column} IN ({listed} values)  ({} candidate rows)",
+            ids.len()
+        ),
+        TableDriver::Candidates { column, ids, .. } => {
             format!(
                 "INDEX RANGE {label}.{column}  ({} candidate rows)",
                 ids.len()

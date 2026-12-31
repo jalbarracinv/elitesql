@@ -348,6 +348,47 @@ impl SecIdxView {
         Ok(Some(out))
     }
 
+    /// Every id that holds one of these values in the newest state, unsorted,
+    /// or `None` once there are more than `cap`. `keys` are encoded, sorted
+    /// and distinct.
+    pub(super) fn values_candidates(
+        &self,
+        keys: &[Vec<u8>],
+        cap: usize,
+    ) -> Result<Option<Vec<String>>> {
+        // One frequent value among few is common (`brand IN (3)`): the page
+        // directory tells without reading its entries.
+        let most = (cap as u64).saturating_mul(2);
+        let mut estimate = 0u64;
+        for key in keys {
+            let from = secondary_pair_prefix(key);
+            let mut past = from.clone();
+            past.push(0xff);
+            for run in self.runs.iter() {
+                estimate += run.index.estimate_between(&from, &past);
+            }
+            if estimate > most {
+                return Ok(None);
+            }
+        }
+        let control = crate::QueryControl::current();
+        let mut out = Vec::new();
+        let mut batch = IdBatch::default();
+        for (position, key) in keys.iter().enumerate() {
+            if position.is_multiple_of(256) {
+                if let Some(control) = &control {
+                    control.check()?;
+                }
+            }
+            self.ids_batch_into(key, None, cap - out.len() + 1, &mut batch)?;
+            if out.len() + batch.len() > cap {
+                return Ok(None);
+            }
+            out.extend(batch.iter().map(str::to_owned));
+        }
+        Ok(Some(out))
+    }
+
     /// `SecIdx::ids_batch_into` over the view.
     pub(super) fn ids_batch_into(
         &self,

@@ -1354,11 +1354,20 @@ fn range_candidates_cover_a_snapshot_older_than_the_index() {
     let list: Vec<String> = (0..2_000).map(|n| format!("({n})")).collect();
     db.query(&format!("INSERT INTO t (n) VALUES {}", list.join(", ")))
         .unwrap();
-    let (lo, hi) = (Value::Int64(100), Value::Int64(149));
-    let candidates = |snapshot: &Snapshot| {
-        db.range_candidates_at(snapshot, "t", "n", Some(&lo), Some(&hi), None)
+    let range = IndexReach::Range {
+        column: "n".into(),
+        lo: Some(Value::Int64(100)),
+        hi: Some(Value::Int64(149)),
+    };
+    let listed = IndexReach::Values {
+        column: "n".into(),
+        values: (100..150).map(Value::Int64).collect(),
+    };
+    let candidates = |snapshot: &Snapshot, reach: &IndexReach| {
+        db.index_candidates_at(snapshot, "t", std::slice::from_ref(reach), None)
             .unwrap()
-            .expect("a narrow range")
+            .expect("a narrow reach")
+            .1
     };
     let visible = |snapshot: &Snapshot, ids: &[String]| {
         db.rows_by_ids_at(snapshot, "t", ids, None, 10_000, None, true)
@@ -1367,7 +1376,7 @@ fn range_candidates_cover_a_snapshot_older_than_the_index() {
             .len()
     };
     let old = db.snapshot();
-    let before = candidates(&old);
+    let before = candidates(&old, &range);
     assert_eq!(before.len(), 50);
     db.query("UPDATE t SET n = 5000 WHERE n >= 100 AND n < 120")
         .unwrap();
@@ -1375,11 +1384,13 @@ fn range_candidates_cover_a_snapshot_older_than_the_index() {
         .unwrap();
     db.query("INSERT INTO t (n) VALUES (101)").unwrap();
     for _ in 0..2 {
-        let after = candidates(&old);
-        assert!(before.iter().all(|id| after.contains(id)));
-        // The row inserted later is a candidate but not visible.
-        assert_eq!((after.len(), visible(&old, &after)), (51, 50));
-        assert_eq!(candidates(&db.snapshot()).len(), 21);
+        for reach in [&range, &listed] {
+            let after = candidates(&old, reach);
+            assert!(before.iter().all(|id| after.contains(id)));
+            // The row inserted later is a candidate but not visible.
+            assert_eq!((after.len(), visible(&old, &after)), (51, 50));
+            assert_eq!(candidates(&db.snapshot(), reach).len(), 21);
+        }
         db.checkpoint().unwrap();
     }
 }

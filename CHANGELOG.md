@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+`IN` lists on an indexed column read only the rows they name. No client change
+is needed, results are the same, and so is the file format.
+
+- SQL: `col IN (...)` on an indexed `int`, `text`, `bool`, `timestamp`, `date`
+  or `time` column uses the index when the listed values reach at most a
+  quarter of the table, in SELECT, joins, UPDATE and DELETE outside an explicit
+  transaction. Until now only `id IN (...)` did; any other list read the whole
+  table. With several lists, a range or an equality, the one that reaches
+  fewer rows is used.
+- A long list that is still checked row by row is searched instead of compared
+  value by value, in SELECT.
+- `EXPLAIN` prints it as `INDEX LOOKUPS t.col IN (N values)  (M candidate rows)`.
+
 ## 0.2.0-beta.12 (`0.2.0b12` on PyPI) — 2026-12-28
 
 Cheaper whole-table reads. No client change is needed, results are the same,

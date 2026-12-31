@@ -1304,6 +1304,9 @@ enum RExpr {
     InList {
         col: (usize, String),
         list: Vec<Value>,
+        /// The values are all of one type and in order, so a row is answered
+        /// by binary search (`sort_long_list`).
+        sorted: bool,
         negated: bool,
     },
     /// N-ary, like [`Expr::And`]/[`Expr::Or`].
@@ -1388,6 +1391,7 @@ fn resolve_expr(tables: &[TableCtx], expr: &Expr) -> Result<RExpr> {
         Expr::InList { col, list, negated } => RExpr::InList {
             col: resolve_col(tables, col)?,
             list: list.iter().map(literal_to_plain_value).collect(),
+            sorted: false,
             negated: *negated,
         },
         Expr::And(terms) => RExpr::And(
@@ -1552,10 +1556,21 @@ fn eval_ctx(row: &ExecRow, e: &RExpr, having: Option<HavingCtx>) -> Result<Truth
             let v = ctx_col_value(row, col, having);
             Truth::of(v.is_null() != *negated)
         }
-        RExpr::InList { col, list, negated } => {
+        RExpr::InList {
+            col,
+            list,
+            sorted,
+            negated,
+        } => {
             let v = ctx_col_value(row, col, having);
             if v.is_null() {
                 return Ok(Truth::Unknown);
+            }
+            if *sorted && list.first().is_some_and(|first| same_variant(first, v)) {
+                let hit = list
+                    .binary_search_by(|item| cmp_vals(item, v).unwrap_or(Ordering::Less))
+                    .is_ok();
+                return Ok(Truth::of(hit != *negated));
             }
             let mut hit = false;
             let mut saw_null = false;
@@ -3566,6 +3581,33 @@ fn exec_select(db: &Db, stmt: &SelectStmt) -> Result<QueryOutput> {
     exec_select_resolved(db, stmt, resolved, &mut reservation)
 }
 
+/// From how many values a list is searched instead of walked.
+const LONG_LIST: usize = 8;
+
+fn same_variant(a: &Value, b: &Value) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b)
+}
+
+/// Put a long `IN` list in order, if a row can then be answered by searching
+/// it exactly as by walking it: values of one type that always compares with
+/// itself, and no NULL, which decides what a miss means.
+fn sort_long_list(list: &mut [Value]) -> bool {
+    let ordered = list.len() >= LONG_LIST
+        && matches!(
+            list[0],
+            Value::Int64(_)
+                | Value::Text(_)
+                | Value::Timestamp(_)
+                | Value::Date(_)
+                | Value::Time(_)
+        )
+        && list.iter().all(|value| same_variant(value, &list[0]));
+    if ordered {
+        list.sort_unstable_by(|a, b| cmp_vals(a, b).unwrap_or(Ordering::Equal));
+    }
+    ordered
+}
+
 /// Give the text literals compared with a date, time or timestamp column that
 /// column's type. The comparison reads such a text the same way, but once per
 /// row. A text that is not valid stays, and fails where it always did.
@@ -3590,10 +3632,13 @@ fn type_literals(tables: &[TableCtx], predicate: &mut RExpr) {
             }
             _ => {}
         },
-        RExpr::InList { col, list, .. } => {
-            for value in list {
+        RExpr::InList {
+            col, list, sorted, ..
+        } => {
+            for value in &mut *list {
                 typed(col, value);
             }
+            *sorted = sort_long_list(list);
         }
         RExpr::IsNull { .. } => {}
         RExpr::And(parts) | RExpr::Or(parts) => {
@@ -3975,6 +4020,7 @@ fn resolve_having_expr(
         Expr::InList { col, list, negated } => RExpr::InList {
             col: grouped_col(tables, col)?,
             list: list.iter().map(literal_to_plain_value).collect(),
+            sorted: false,
             negated: *negated,
         },
         Expr::And(terms) => RExpr::And(

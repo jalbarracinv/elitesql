@@ -2787,6 +2787,27 @@ const TEXT_COLLECT_MAX_POSTINGS: usize = 32_768;
 /// so a step only bounds the ids buffered at once.
 const INDEX_SNAPSHOT_CHUNK_IDS: usize = 512;
 
+/// What a statement asks of one indexed column, for `index_candidates_at`.
+/// Values have the column's own type and are never NULL.
+pub(crate) enum IndexReach {
+    /// Both bounds inclusive; at least one is there.
+    Range {
+        column: String,
+        lo: Option<Value>,
+        hi: Option<Value>,
+    },
+    /// `column IN (...)`.
+    Values { column: String, values: Vec<Value> },
+}
+
+impl IndexReach {
+    pub(crate) fn column(&self) -> &str {
+        match self {
+            IndexReach::Range { column, .. } | IndexReach::Values { column, .. } => column,
+        }
+    }
+}
+
 /// A range on an indexed column drives a statement when it reaches at most
 /// one row in this many; past that, reading the whole table costs less than
 /// looking each row up.
@@ -9537,33 +9558,26 @@ impl Db {
         )
     }
 
-    /// The rows a range on an indexed column can match, as physical ids sorted
-    /// and distinct, or `None` when the table is better read whole.
+    /// The rows the narrowest of `reaches` can match, as physical ids sorted
+    /// and distinct, with its position, or `None` when the table is better
+    /// read whole.
     ///
     /// The answer is a superset: the caller still evaluates every predicate
     /// on each row, at its own snapshot. It holds every id the index gives
-    /// for the range in the newest state, plus every row changed after the
+    /// for the condition in the newest state, plus every row changed after the
     /// snapshot, whose older value the index may no longer know.
     ///
     /// `rival` is an equality on another indexed column that could drive the
-    /// statement instead; the range is preferred only if it reaches fewer rows.
-    pub(crate) fn range_candidates_at(
+    /// statement instead; a reach is preferred only if it holds fewer rows.
+    pub(crate) fn index_candidates_at(
         &self,
         snapshot: &Snapshot,
         table: &str,
-        column: &str,
-        lo: Option<&Value>,
-        hi: Option<&Value>,
+        reaches: &[IndexReach],
         rival: Option<(&str, &Value)>,
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<Option<(usize, Vec<String>)>> {
         self.validate_snapshot_owner(snapshot)?;
         let Some(view) = view_covering(&self.shared, snapshot.version) else {
-            return Ok(None);
-        };
-        let Some(index) = view
-            .secondary
-            .get(&single_secondary_index_key(table, column))
-        else {
             return Ok(None);
         };
         let rival = match rival {
@@ -9576,7 +9590,7 @@ impl Db {
                 };
                 let key = index_key(value);
                 let mut ids = IdBatch::default();
-                // A selective equality wins without looking at the range.
+                // A selective equality wins without looking at the others.
                 index.ids_batch_into(&key, None, RANGE_RIVAL_ROWS, &mut ids)?;
                 if ids.len() < RANGE_RIVAL_ROWS {
                     return Ok(None);
@@ -9585,19 +9599,51 @@ impl Db {
             }
             None => None,
         };
-        let entries = index.approximate_entries();
-        if entries < RANGE_MIN_ENTRIES {
-            return Ok(None);
+        let mut best: Option<(usize, Vec<String>)> = None;
+        for (position, reach) in reaches.iter().enumerate() {
+            let Some(index) = view
+                .secondary
+                .get(&single_secondary_index_key(table, reach.column()))
+            else {
+                continue;
+            };
+            let entries = index.approximate_entries();
+            if entries < RANGE_MIN_ENTRIES {
+                return Ok(None);
+            }
+            // The ids are held for the whole statement, outside its measured
+            // batches, so they get a bounded share of its memory. Past the
+            // first reach, only a narrower one is worth finishing.
+            let mut cap = (entries / RANGE_MAX_FRACTION)
+                .min(self.shared.opts.memory.query_working_bytes / RANGE_BYTES_PER_ID);
+            if let Some((_, ids)) = &best {
+                cap = cap.min(ids.len());
+            }
+            let found = match reach {
+                IndexReach::Range { lo, hi, .. } => {
+                    let (lo, hi) = (lo.as_ref().map(index_key), hi.as_ref().map(index_key));
+                    let Some(tag) = lo.as_ref().or(hi.as_ref()).and_then(|key| key.first()) else {
+                        continue;
+                    };
+                    index.range_candidates(lo.as_deref(), hi.as_deref(), *tag, cap)?
+                }
+                IndexReach::Values { values, .. } => {
+                    // Each value costs a descent of the index, so a list is
+                    // held to the same bound as the rows it may find.
+                    if values.len() > entries / RANGE_MAX_FRACTION {
+                        continue;
+                    }
+                    let mut keys: Vec<Vec<u8>> = values.iter().map(index_key).collect();
+                    keys.sort_unstable();
+                    keys.dedup();
+                    index.values_candidates(&keys, cap)?
+                }
+            };
+            if let Some(ids) = found {
+                best = Some((position, ids));
+            }
         }
-        // The ids are held for the whole statement, outside its measured
-        // batches, so they get a bounded share of its memory.
-        let cap = (entries / RANGE_MAX_FRACTION)
-            .min(self.shared.opts.memory.query_working_bytes / RANGE_BYTES_PER_ID);
-        let (lo, hi) = (lo.map(index_key), hi.map(index_key));
-        let Some(tag) = lo.as_ref().or(hi.as_ref()).and_then(|key| key.first()) else {
-            return Ok(None);
-        };
-        let Some(mut ids) = index.range_candidates(lo.as_deref(), hi.as_deref(), *tag, cap)? else {
+        let Some((position, mut ids)) = best else {
             return Ok(None);
         };
         if view.version != snapshot.version {
@@ -9615,7 +9661,7 @@ impl Db {
                 return Ok(None);
             }
         }
-        Ok(Some(ids))
+        Ok(Some((position, ids)))
     }
 
     /// One batch of the given rows as of `snapshot`: the next `limit` ids

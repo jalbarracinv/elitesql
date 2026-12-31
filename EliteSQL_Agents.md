@@ -276,9 +276,10 @@ WHERE u.email = 'ana@example.com'
 
 Indexa las claves de join y los campos de igualdad frecuentes. `EXPLAIN
 <SELECT>` valida y muestra el plan sin ejecutarlo: busca `POINT LOOKUP`,
-`INDEX LOOKUP`, `INDEX RANGE` o `INDEX PROBE`; una línea `SCAN ... no index`
+`INDEX LOOKUP`, `INDEX LOOKUPS`, `INDEX RANGE` o `INDEX PROBE`; una línea `SCAN ... no index`
 señala un índice que puede ser necesario. Un rango sobre un `int`, `timestamp`,
-`date` o `time` indexado usa el índice si alcanza hasta un cuarto de la tabla. No hay `EXPLAIN ANALYZE`, `FULL OUTER JOIN` ni
+`date` o `time` indexado, y una lista `IN (...)` sobre una columna indexada
+(también `text` y `bool`), usan el índice si alcanzan hasta un cuarto de la tabla. No hay `EXPLAIN ANALYZE`, `FULL OUTER JOIN` ni
 `CROSS JOIN`.
 
 `ORDER BY` permite varias columnas con `ASC` (predeterminado) o `DESC` y una

@@ -1,4 +1,4 @@
-//! Ranges on an indexed column. Every statement runs against two tables with
+//! Ranges and `IN` lists on an indexed column. Every statement runs against two tables with
 //! the same rows, one indexed and one not: both must always agree, whatever
 //! access path the planner took.
 
@@ -112,7 +112,7 @@ fn seeded_with(opts: DbOptions, rng: &mut Rng) -> (TempDir, Db) {
     for table in ["fast", "slow"] {
         run(&db, &format!("CREATE TABLE {table} ({COLUMNS})"));
     }
-    for column in ["n", "at", "day", "hour", "g"] {
+    for column in ["n", "at", "day", "hour", "g", "name"] {
         run(&db, &format!("CREATE INDEX ON fast ({column})"));
     }
     insert(&db, rng, 1..ROWS + 1);
@@ -149,9 +149,43 @@ fn condition(rng: &mut Rng) -> String {
     out
 }
 
+/// A random condition with at least one list on an indexed column.
+fn list_condition(rng: &mut Rng) -> String {
+    let column = ["n", "at", "day", "hour", "name", "g"][rng.below(6) as usize];
+    let size = [1, 3, 20, 300, 1_200][rng.below(5) as usize];
+    let mut list: Vec<String> = (0..size)
+        .map(|_| match column {
+            "name" => format!("'name{}'", rng.below(60)),
+            "g" => rng.below(9).to_string(),
+            _ => literal(column, rng.below(10_000)),
+        })
+        .collect();
+    match rng.below(10) {
+        0 => list.push("NULL".into()),
+        1 if column == "n" => list.push("4.5".into()),
+        2 => list = vec!["NULL".into()],
+        _ => {}
+    }
+    let not = if rng.below(8) == 0 { "NOT " } else { "" };
+    let mut out = format!("{column} {not}IN ({})", list.join(","));
+    match rng.below(7) {
+        0 => out += &format!(" AND g = {}", rng.below(6)),
+        1 => out += &format!(" AND n > {}", rng.below(9_000) - 5_000),
+        2 => out += " AND name IN ('name3','name5')",
+        3 => out += " AND (g = 1 OR x > 50)",
+        4 => out += &format!(" AND at < {}", literal("at", rng.below(10_000))),
+        _ => {}
+    }
+    out
+}
+
 fn compare(db: &Db, rng: &mut Rng, times: usize) {
-    for _ in 0..times {
-        let c = condition(rng);
+    for turn in 0..2 * times {
+        let c = if turn % 2 == 0 {
+            condition(rng)
+        } else {
+            list_condition(rng)
+        };
         same(db, &format!("SELECT * FROM {{t}} WHERE {c}"));
         same(
             db,
@@ -221,6 +255,85 @@ fn a_narrow_range_uses_the_index_and_a_wide_one_scans() {
 }
 
 #[test]
+fn a_short_list_uses_the_index_and_a_broad_one_scans() {
+    let mut rng = Rng(14);
+    let (_d, db) = seeded(&mut rng);
+    for column in ["n", "at", "day", "hour"] {
+        let some: Vec<String> = (0..60).map(|k| literal(column, k * 150)).collect();
+        let sql = format!(
+            "SELECT id FROM fast WHERE {column} IN ({})",
+            some.join(", ")
+        );
+        assert!(
+            plan(&db, &sql).starts_with(&format!("INDEX LOOKUPS fast.{column} IN (60 values)")),
+            "{}",
+            plan(&db, &sql)
+        );
+        same(&db, &sql.replace("fast", "{t}"));
+    }
+    let text = "SELECT id FROM {t} WHERE name IN ('name1', 'nope', 'name2', NULL)";
+    assert!(plan(&db, &text.replace("{t}", "fast"))
+        .starts_with("INDEX LOOKUPS fast.name IN (3 values)"));
+    assert!(same(&db, text) > 0);
+    // One value held by a fifth of the rows still pays; two do not.
+    assert!(plan(&db, "SELECT id FROM fast WHERE g IN (1)").starts_with("INDEX LOOKUPS"));
+    for scanned in [
+        "g IN (1, 2)",
+        "n NOT IN (1, 2)",
+        "n IN (1, 4.5)",
+        "x IN (1.5, 2.5)",
+        "n IN (1, 2) OR g = 1",
+    ] {
+        let sql = format!("SELECT id FROM fast WHERE {scanned}");
+        assert!(plan(&db, &sql).starts_with("SCAN fast"), "{scanned}");
+        same(&db, &sql.replace("fast", "{t}"));
+    }
+    // More values than a quarter of the rows are not worth looking up.
+    let many: Vec<String> = (0..900).map(|k| (20_000 + k).to_string()).collect();
+    let sql = format!("SELECT id FROM fast WHERE n IN ({})", many.join(", "));
+    assert!(plan(&db, &sql).starts_with("SCAN fast"));
+    assert_eq!(same(&db, &sql.replace("fast", "{t}")), 0);
+}
+
+#[test]
+fn the_narrowest_of_two_lists_and_a_range_drives() {
+    let mut rng = Rng(15);
+    let (_d, db) = seeded(&mut rng);
+    both(&db, "UPDATE {t} SET n = 7777 WHERE id < 4");
+    let sql =
+        "SELECT id FROM {t} WHERE g IN (1) AND n IN (7777, 7778) AND name IN ('name1', 'name2') \
+               AND at > '2026-02-01'";
+    assert!(plan(&db, &sql.replace("{t}", "fast")).starts_with("INDEX LOOKUPS fast.n"));
+    same(&db, sql);
+    let sql = "SELECT id FROM {t} WHERE g IN (1) AND n >= 7777";
+    assert!(plan(&db, &sql.replace("{t}", "fast")).starts_with("INDEX RANGE fast.n"));
+    same(&db, sql);
+    // An equality that matches few rows is not measured against the list.
+    let sql = "SELECT id FROM {t} WHERE n = 7777 AND name IN ('name1', 'name2')";
+    assert!(plan(&db, &sql.replace("{t}", "fast")).starts_with("INDEX LOOKUP fast.n ="));
+    same(&db, sql);
+}
+
+#[test]
+fn a_list_with_a_value_of_another_type_still_fails() {
+    let mut rng = Rng(16);
+    let (_d, db) = seeded(&mut rng);
+    for bad in [
+        "n IN (1, 'a')",
+        "name IN ('a', 5)",
+        "at IN ('nonsense', '2026-01-01')",
+    ] {
+        let fails = |t: &str| {
+            db.query(&format!("SELECT id FROM {t} WHERE {bad}"))
+                .err()
+                .map(|e| e.to_string())
+        };
+        assert!(fails("fast").is_some(), "{bad}");
+        assert_eq!(fails("fast"), fails("slow"), "{bad}");
+    }
+}
+
+#[test]
 fn the_most_selective_of_equality_and_range_drives() {
     let mut rng = Rng(12);
     let (_d, db) = seeded(&mut rng);
@@ -285,7 +398,11 @@ fn agrees_through_writes_checkpoints_compaction_and_reopening() {
         compare(&db, &mut rng, 12);
         for round in 0..6 {
             for _ in 0..6 {
-                let c = condition(&mut rng);
+                let c = if rng.below(2) == 0 {
+                    condition(&mut rng)
+                } else {
+                    list_condition(&mut rng)
+                };
                 let column = ["n", "at", "day", "hour"][rng.below(4) as usize];
                 let to = literal(column, rng.below(10_000));
                 match rng.below(5) {
@@ -331,6 +448,27 @@ fn an_open_cursor_keeps_its_snapshot() {
     run(&db, "UPDATE fast SET n = -4000 WHERE n >= 0 AND n < 300");
     run(&db, "DELETE FROM fast WHERE n >= 300 AND n < 500");
     run(&db, "UPDATE fast SET n = 10 WHERE n > 4000");
+    db.checkpoint().unwrap();
+    got.extend(cursor.map(|row| row.unwrap()));
+    assert_eq!(got, before);
+    assert_ne!(rows(&db, sql), before);
+}
+
+#[test]
+fn an_open_cursor_over_a_list_keeps_its_snapshot() {
+    let mut rng = Rng(34);
+    let (_d, db) = seeded(&mut rng);
+    let sql = "SELECT id, name FROM fast WHERE name IN ('name1', 'name2', 'name3')";
+    assert!(plan(&db, sql).starts_with("INDEX LOOKUPS"));
+    let before = rows(&db, sql);
+    let mut cursor = db.query_cursor(sql).unwrap();
+    let mut got = vec![cursor.next().unwrap().unwrap()];
+    run(
+        &db,
+        "UPDATE fast SET name = 'gone' WHERE name IN ('name1', 'name2')",
+    );
+    run(&db, "UPDATE fast SET name = 'name1' WHERE name = 'name9'");
+    run(&db, "DELETE FROM fast WHERE name = 'name3'");
     db.checkpoint().unwrap();
     got.extend(cursor.map(|row| row.unwrap()));
     assert_eq!(got, before);

@@ -1264,11 +1264,17 @@ Heuristic, no cost model:
    the one that matches fewer rows is used. Tables under some 500 rows, `text`
    and `float` columns, composite indexes and statements inside an explicit
    transaction do not use ranges.
-4. Any other filter → full scan + filter. `UPDATE` and `DELETE` stream the
+4. `IN (...)` on an indexed `int`, `text`, `bool`, `timestamp`, `date` or
+   `time` column → one index lookup per listed value (`INDEX LOOKUPS` in
+   `EXPLAIN`), under the same limits as a range: at most a quarter of the
+   table, and as many listed values. The narrowest of the lists and the range
+   is used. A list with a value that does not fit the column (`5.5` in an
+   `int`) scans. `NOT IN` never uses an index.
+5. Any other filter → full scan + filter. `UPDATE` and `DELETE` stream the
    scan in bounded batches; only the rows they change are held, by their
    transaction.
-5. Single-table filters are pushed **below** the join.
-6. Joins: when the new side has a useful equality index (including `id`), bounded index probes; otherwise a partitioned Grace Hash Join using the query spill budget.
+6. Single-table filters are pushed **below** the join.
+7. Joins: when the new side has a useful equality index (including `id`), bounded index probes; otherwise a partitioned Grace Hash Join using the query spill budget.
 
 Practical rule: **index your join columns** (`orders.user_id`) and your frequent lookup columns.
 
@@ -1292,7 +1298,7 @@ JOIN INNER (index nested-loop)
     filter: o.total > 100
 ```
 
-The plan is not a prediction: the executor reads its access path and join strategy from the same functions EXPLAIN does. Only `INDEX RANGE` depends on the data, so the same query may use the index for one week and scan for a year; its number of candidate rows is counted in the index when the statement opens, not estimated.
+The plan is not a prediction: the executor reads its access path and join strategy from the same functions EXPLAIN does. Only `INDEX RANGE` and `INDEX LOOKUPS` depend on the data, so the same query may use the index for one week and scan for a year; the number of candidate rows is counted in the index when the statement opens, not estimated.
 
 The line that matters most is the access path, because the gap between them is five orders of magnitude (see [Reference performance](#reference-performance)):
 
@@ -1301,6 +1307,7 @@ The line that matters most is the access path, because the gap between them is f
 | `POINT LOOKUP t.id = '...'` | direct fetch by primary key |
 | `INDEX LOOKUP t.col = v` | secondary index on `col` |
 | `INDEX RANGE t.col (N candidate rows)` | the `N` rows whose `col` is in the range, found in its secondary index; the filters are checked on each |
+| `INDEX LOOKUPS t.col IN (N values)  (M candidate rows)` | the `M` rows that hold one of the `N` listed values, found in its secondary index; the filters are checked on each |
 | `INDEX PROBE t.col = u.other` | per-row index probe, the inner side of an index nested-loop join |
 | `SCAN t` | full scan |
 | `SCAN t (equality col = v, no index)` | equality with **no index**: still a full scan — the one to go index |
