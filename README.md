@@ -4,7 +4,7 @@
 
 # EliteSQL
 
-> **Beta release `0.2.0-beta.13` (`0.2.0b13` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: queries that read a whole table take about 60% of the time. Minor API refinements may still occur before 1.0.
+> **Beta release `0.2.0-beta.13` (`0.2.0b13` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: an `IN` list on an indexed column reads only the rows it names. Minor API refinements may still occur before 1.0.
 
 > **A tiny operational database for AI-native apps.**
 > Records, SQL, concurrent durable transactions, BM25, and native HNSW in one `pip install`.
