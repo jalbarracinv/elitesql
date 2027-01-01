@@ -47,6 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::allocator::Lifetime;
 use elitesql_core::jsonio::VectorEncoding;
 use elitesql_core::{
     jsonio, statement_kind, Db, Error, QueryCursor, QueryOutput, Record, StatementKind, Txn, Value,
@@ -1905,6 +1906,37 @@ fn statement_control(
         .transpose()
 }
 
+/// Whether what this request allocates outlives it. By its first word: parsing
+/// the statement would cost more than an occasional wrong guess.
+fn lifetime_of(op: &str, request: &J) -> Lifetime {
+    let writes =
+        match op {
+            "query" | "query_in_txn" => request
+                .get("sql")
+                .and_then(|sql| sql.as_str())
+                .is_some_and(|sql| {
+                    let word = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic());
+                    !word.take(1).any(|w| {
+                        w.eq_ignore_ascii_case("select") || w.eq_ignore_ascii_case("explain")
+                    })
+                }),
+            "txn_insert"
+            | "txn_update"
+            | "txn_delete"
+            | "commit"
+            | "checkpoint"
+            | "compact"
+            | "create_vector_index"
+            | "create_text_index" => true,
+            _ => false,
+        };
+    if writes {
+        Lifetime::Kept
+    } else {
+        Lifetime::Passing
+    }
+}
+
 fn handle_request<'db>(
     db: &'db Db,
     request: J,
@@ -1939,6 +1971,7 @@ fn handle_request<'db>(
         }
         return Response::Json(response);
     }
+    crate::allocator::allocate_for(lifetime_of(op, &request));
     let _heavy = match settings.heavy_maintenance {
         Some(gate) if matches!(op, "compact" | "backup") => match gate.try_lock() {
             Ok(guard) => Some(guard),
@@ -2241,6 +2274,12 @@ fn sidecar_backup(db: &Db, request: &J, settings: OpSettings<'_>) -> Result<J, E
             .as_bool()
             .ok_or_else(|| Error::InvalidArgument("verify must be true or false".into()))?,
     };
+    let search_indexes = match request.get("search_indexes") {
+        None | Some(J::Null) => true,
+        Some(value) => value
+            .as_bool()
+            .ok_or_else(|| Error::InvalidArgument("search_indexes must be true or false".into()))?,
+    };
     if let Some(max) = settings.max_backups {
         let entries = std::fs::read_dir(dir)?.count();
         if entries >= max {
@@ -2251,7 +2290,7 @@ fn sidecar_backup(db: &Db, request: &J, settings: OpSettings<'_>) -> Result<J, E
         }
     }
     let dst = dir.join(name);
-    let report = db.backup(&dst)?;
+    let report = db.backup_with(&dst, &elitesql_core::BackupOptions { search_indexes })?;
     let warnings = if verify {
         let check = elitesql_core::check(&dst)?;
         if !check.is_ok() {
@@ -2339,6 +2378,20 @@ fn stats_json(db: &Db) -> J {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn writes_allocate_to_keep_and_reads_to_free() {
+        let of = |op: &str, sql: &str| lifetime_of(op, &json!({"op": op, "sql": sql}));
+        for sql in ["SELECT 1", "  select(1)", "\nExplain SELECT 1"] {
+            assert_eq!(of("query", sql), Lifetime::Passing, "{sql}");
+        }
+        for sql in ["INSERT INTO t VALUES (1)", "update t SET a = 1", "selected"] {
+            assert_eq!(of("query_in_txn", sql), Lifetime::Kept, "{sql}");
+        }
+        assert_eq!(of("commit", ""), Lifetime::Kept);
+        assert_eq!(of("query_open", "SELECT 1"), Lifetime::Passing);
+        assert_eq!(of("backup", ""), Lifetime::Passing);
+    }
 
     #[test]
     fn vectors_travel_as_base64_when_asked_in_query_cursor_and_search() {

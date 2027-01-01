@@ -270,7 +270,7 @@ pub(super) fn check_logical(
             }
         }
     }
-    let db = match crate::Db::open_read_only(dir) {
+    let db = match crate::Db::open_for_check(dir) {
         Ok(db) => db,
         Err(error) => {
             report.warnings.push(format!(

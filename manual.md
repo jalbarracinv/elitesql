@@ -258,14 +258,16 @@ Current limits of the server mode, so you can tell what it is not:
   state write lock) and query-memory admission counters since the server
   opened the database; load tests diff two snapshots.
   Its `memory` object tells where the memory is: index deltas, maintenance,
-  vector navigation caches and, with glibc 2.33 or later,
-  `allocator_in_use_bytes` and `allocator_retained_bytes`. Much retained and
-  little in use is memory the engine already freed and the allocator kept.
-- **Allocator arenas.** glibc keeps up to eight malloc arenas per CPU, and each
-  retains the largest response its threads ever built. With a single CPU
-  `serve` caps them at two. With more it leaves the default, because sharing
-  arenas costs throughput: if memory matters more, set `MALLOC_ARENA_MAX`
-  (two per CPU is a reasonable start). An explicit value always wins.
+  vector navigation caches and, on Linux, `allocator_in_use_bytes` and
+  `allocator_retained_bytes`: resident memory that is free, which the allocator
+  keeps to hand out again.
+- **Allocator.** On Linux the executable carries jemalloc, and the server
+  allocates what writes leave behind apart from what reads use and free, so
+  that memory goes back to the system a fraction of a second after a query
+  ends. `MALLOC_ARENA_MAX` and the other glibc settings have no effect on it;
+  `_RJEM_MALLOC_CONF` does. `dirty_decay_ms:0` there gives the lowest peaks and
+  costs throughput under load. Only the executable: the embedded library uses
+  the allocator of its host process.
 - **Supervision.** `{"op":"health"}` reports whether the database accepts
   writes (`writable`, and `fenced` with the reason when it does not) and
   `handler_panics`. An internal panic while serving a request closes only that
@@ -287,6 +289,11 @@ Current limits of the server mode, so you can tell what it is not:
 - **Maintenance.** One `compact` or `backup` at a time; another gets code 22
   meanwhile. `--max-backups <n>` refuses new backups once the directory holds
   that many entries. None is ever deleted for you.
+- **Lighter backups.** `"search_indexes": false` in the `backup` request
+  (`search_indexes=False` in Python) leaves the text and vector indexes out of
+  the copy, which only declares them. Building them is most of the work of a
+  backup, and `restore` builds them again in any case. Opening such a copy
+  directly builds them then; read-only, it does so in memory.
 - **Large requests** (over 256 KiB) are taken a few at a time, one per core and
   at least eight; the rest wait their turn.
 - **Pool your connections.** A thread per connection is cheap until there are

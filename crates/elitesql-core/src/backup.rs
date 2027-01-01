@@ -27,6 +27,25 @@ pub struct BackupReport {
     pub records: u64,
 }
 
+/// What [`Db::backup_with`] writes besides the data.
+#[derive(Debug, Clone)]
+pub struct BackupOptions {
+    /// Build the text and vector indexes inside the copy (the default), so it
+    /// can be searched as it is. Without them the copy only declares them:
+    /// building them is most of the time and memory of a backup, and
+    /// [`restore`] builds them again in any case. A writable open builds them
+    /// too; a read-only one has to do it in memory.
+    pub search_indexes: bool,
+}
+
+impl Default for BackupOptions {
+    fn default() -> Self {
+        BackupOptions {
+            search_indexes: true,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct RestoreReport {
     pub tables: usize,
@@ -57,6 +76,15 @@ impl Db {
     /// preserved; segment history is not (the backup is born compacted).
     /// Tables created after the call began may appear empty in the copy.
     pub fn backup(&self, dst: impl AsRef<Path>) -> Result<BackupReport> {
+        self.backup_with(dst, &BackupOptions::default())
+    }
+
+    /// [`Db::backup`] with a choice of what the copy carries.
+    pub fn backup_with(
+        &self,
+        dst: impl AsRef<Path>,
+        options: &BackupOptions,
+    ) -> Result<BackupReport> {
         let dst = dst.as_ref();
         let _destination = lock_destination(dst)?;
         if dst.exists() {
@@ -86,6 +114,10 @@ impl Db {
             for schema in &schemas {
                 let mut loading_schema = TableSchema::clone(schema);
                 loading_schema.foreign_keys.clear();
+                if !options.search_indexes {
+                    loading_schema.vector_indexes.clear();
+                    loading_schema.text_indexes.clear();
+                }
                 out.create_table(loading_schema)?;
             }
             for table in self.tables() {
@@ -119,6 +151,9 @@ impl Db {
             out.wait_vector_indexing()?;
             out.checkpoint()?;
             out.restore_identity_high_water(&identities)?;
+            if !options.search_indexes {
+                out.declare_search_indexes(&schemas)?;
+            }
             Ok(report)
         })();
         remove_partial_creation_lock(&partial);

@@ -5763,13 +5763,28 @@ impl Db {
     }
 
     pub fn open_with(path: impl AsRef<Path>, opts: DbOptions) -> Result<Db> {
+        Self::open_inner(path.as_ref(), opts, true)
+    }
+
+    /// A read-only view for the offline check, which compares rows and the
+    /// primary and secondary indexes but never searches: without the text and
+    /// vector indexes, a copy that leaves them out needs no memory for them.
+    pub(crate) fn open_for_check(path: &Path) -> Result<Db> {
+        let opts = DbOptions {
+            read_only: true,
+            ..DbOptions::default()
+        };
+        Self::open_inner(path, opts, false)
+    }
+
+    fn open_inner(path: &Path, opts: DbOptions, search_indexes: bool) -> Result<Db> {
         opts.auto_compaction.validate()?;
         opts.memory.validate()?;
         if opts.full_fsync {
             crate::durable::enable_full_fsync();
         }
         let memory_governor = MemoryGovernor::new(opts.memory.limits());
-        let dir = path.as_ref().to_path_buf();
+        let dir = path.to_path_buf();
         let ro = opts.read_only;
         let mut recovery_warnings: Vec<String> = Vec::new();
         if !dir.join(MARKER_FILE).exists() {
@@ -5789,10 +5804,17 @@ impl Db {
             manifest.required_wal_id,
             manifest.committed_version,
         )?;
-        let catalog = match manifest.catalog.clone() {
+        let mut catalog = match manifest.catalog.clone() {
             Some(catalog) => catalog,
             None => Catalog::load(&dir.join(CATALOG_FILE))?,
         };
+        if !search_indexes {
+            debug_assert!(ro, "a writable handle would publish a catalog without them");
+            for table in &mut catalog.tables {
+                table.vector_indexes.clear();
+                table.text_indexes.clear();
+            }
+        }
         let catalog_has_legacy_secondary_indexes =
             catalog_mirror_has_legacy_secondary_indexes(&dir);
         if used_prev && !ro {
@@ -8683,6 +8705,31 @@ impl Db {
             return Err(error);
         }
         Ok(())
+    }
+
+    /// Declare the text and vector indexes of a private copy target that was
+    /// loaded without them. Nothing builds them here: the first writable open
+    /// does. It must be the last write to the target, whose open handle does
+    /// not hold the indexes its catalog now names.
+    pub(crate) fn declare_search_indexes(&self, schemas: &[TableSchema]) -> Result<()> {
+        let _ddl = self.acquire_ddl_guard();
+        let mut catalog = self.shared.state.read().unwrap().catalog.clone();
+        for schema in schemas {
+            let target = catalog
+                .tables
+                .iter_mut()
+                .find(|table| table.name == schema.name)
+                .ok_or_else(|| Error::TableNotFound(schema.name.clone()))?;
+            target.vector_indexes = schema.vector_indexes.clone();
+            target.text_indexes = schema.text_indexes.clone();
+        }
+        catalog.validate()?;
+        let mut commit = lock_commit_for_maintenance(&self.shared)?;
+        let mut state = self.shared.state.write().unwrap();
+        match publish_catalog_generation_locked(&self.shared, &mut commit, &mut state, catalog)? {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 
     /// Persist recovered sequence metadata even when there are no live rows

@@ -1742,7 +1742,9 @@ class SidecarClient:
     def compact(self) -> None:
         self._call({"op": "compact"})
 
-    def backup(self, name: str, verify: bool = True) -> dict[str, Any]:
+    def backup(
+        self, name: str, verify: bool = True, search_indexes: bool = True
+    ) -> dict[str, Any]:
         """Online backup of the sidecar's database, taken by the server.
 
         Same copy as ``EliteSQL.backup``, made by the process that owns the
@@ -1753,6 +1755,10 @@ class SidecarClient:
         plain name (letters, digits, ``-``, ``_``, ``.``), never a path, and
         must not exist yet.
 
+        ``search_indexes=False`` leaves the text and vector indexes out of the
+        copy, which takes a fraction of the time and memory. ``elitesql
+        restore`` builds them again either way.
+
         The call waits for the whole copy: give this client a ``timeout``
         that covers it, or none. A timeout does not cancel the backup on the
         server; it only loses the answer.
@@ -1760,7 +1766,10 @@ class SidecarClient:
         Returns ``{"path": str, "tables": int, "records": int,
         "verified": bool, "warnings": [str, ...]}``.
         """
-        return dict(self._call({"op": "backup", "name": name, "verify": bool(verify)}))
+        request = {"op": "backup", "name": name, "verify": bool(verify)}
+        if not search_indexes:
+            request["search_indexes"] = False
+        return dict(self._call(request))
 
 
 class SidecarQueryCursor:

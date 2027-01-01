@@ -337,6 +337,14 @@ class RealSidecarTests(unittest.TestCase):
         self.assertEqual(rows, report["records"])
         self.assertTrue(client.health()["writable"])
 
+        client.create_text_index("docs", "body")
+        light = client.backup("light", search_indexes=False)
+        self.assertTrue(light["verified"])
+        self.assertEqual(light["warnings"], [])
+        self.assertEqual(light["records"], client.query("SELECT count(*) FROM docs")["rows"][0][0])
+        built = [f.name for f in (Path(light["path"]) / "indexes").glob("*tidx*")]
+        self.assertEqual(built, [])
+
         with self.assertRaises(EliteSQLError) as again:
             client.backup("nightly")
         self.assertIn("already exists", str(again.exception))

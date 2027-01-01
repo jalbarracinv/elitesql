@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+The Linux server returns the memory it is not using. No client change is
+needed, results are the same, and so is the file format.
+
+- The Linux executable uses jemalloc, and the server keeps what writes leave
+  behind in an arena apart from what reads allocate and free. On 2 CPUs, with 6
+  readers and 2 writers over a 566 MB database, it settles at 123 MB instead of
+  491 MB (glibc with two arenas), and reads go from about 75 to 125 per second.
+  With 16 clients on 7 CPUs asking for 100 rows each, reads are 3 to 9% slower
+  than with uncapped glibc and it holds about 30 MB more. `MALLOC_ARENA_MAX` no longer has any effect.
+- A backup can leave the text and vector indexes out of the copy:
+  `"search_indexes": false` in the `backup` request, `search_indexes=False` in
+  `SidecarClient.backup`, `Db::backup_with` in Rust. `restore` has always built
+  them again. On the same database, under load, 16 seconds instead of 70.
+- `check` no longer loads the text and vector indexes, which it never compared.
+
 ## 0.2.0-beta.13 (`0.2.0b13` on PyPI) — 2026-12-31
 
 `IN` lists on an indexed column read only the rows they name. No client change

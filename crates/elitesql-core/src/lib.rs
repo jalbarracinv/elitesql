@@ -82,7 +82,7 @@ mod vector;
 mod wal;
 
 pub use analysis::TextAnalyzer;
-pub use backup::{restore, BackupReport, RestoreReport};
+pub use backup::{restore, BackupOptions, BackupReport, RestoreReport};
 pub use check::{check, CheckReport};
 pub use collate::Collation;
 pub use db::{

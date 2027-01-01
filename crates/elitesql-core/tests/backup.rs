@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
 
 use elitesql_core::{
-    check, restore, Column, ColumnType, Db, DbOptions, Record, TableSchema, Value,
+    check, restore, BackupOptions, Column, ColumnType, Db, DbOptions, Record, TableSchema, Value,
     VectorIndexOptions, VectorSearchOptions,
 };
 use tempfile::TempDir;
@@ -266,4 +266,70 @@ fn restore_refuses_corrupt_backup_and_existing_destination() {
     let err = restore(&backup, &dst).unwrap_err();
     assert!(err.to_string().contains("failed check"), "{err}");
     assert!(!dst.exists(), "nothing materialized from a bad backup");
+}
+
+#[test]
+fn a_backup_without_search_indexes_declares_them_and_restore_builds_them() {
+    let (dir, db) = populated_db();
+    let full = dir.path().join("full.esql");
+    let light = dir.path().join("light.esql");
+    let expected = db.backup(&full).unwrap();
+    let options = BackupOptions {
+        search_indexes: false,
+    };
+    let report = db.backup_with(&light, &options).unwrap();
+    assert_eq!(report.tables, expected.tables);
+    assert_eq!(report.records, expected.records);
+
+    // Only the copy made with them has their files.
+    let search_files = |path: &std::path::Path| {
+        std::fs::read_dir(path.join("indexes"))
+            .map(|entries| {
+                entries
+                    .map(|e| e.unwrap().file_name().into_string().unwrap())
+                    .filter(|name| name.contains("tidx") || name.contains("vidx"))
+                    .count()
+            })
+            .unwrap_or(0)
+    };
+    assert!(search_files(&full) > 0);
+    assert_eq!(search_files(&light), 0);
+
+    let checked = check(&light).unwrap();
+    assert!(checked.is_ok(), "{:?}", checked.errors);
+    assert!(checked.warnings.is_empty(), "{:?}", checked.warnings);
+
+    let found = |db: &Db| {
+        let text: Vec<String> = db
+            .search_text("notes", "body", "rust", 10, None)
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect();
+        let vector: Vec<String> = db
+            .search_vector(
+                "notes",
+                "emb",
+                &[1.0, 0.0, 0.0, 0.0],
+                10,
+                &VectorSearchOptions::default(),
+            )
+            .unwrap()
+            .into_iter()
+            .map(|hit| hit.id)
+            .collect();
+        (text, vector)
+    };
+    let wanted = found(&db);
+    assert_eq!((wanted.0.len(), wanted.1.len()), (2, 3));
+
+    // Restored, opened read-only and opened to write: always the same answers.
+    let restored = dir.path().join("restored.esql");
+    restore(&light, &restored).unwrap();
+    assert_eq!(found(&Db::open(&restored).unwrap()), wanted);
+    assert_eq!(found(&Db::open_read_only(&light).unwrap()), wanted);
+    let opened = Db::open(&light).unwrap();
+    assert_eq!(found(&opened), wanted);
+    drop(opened);
+    assert!(search_files(&light) > 0);
 }

@@ -1,0 +1,5 @@
+# jemalloc fixes the page size when it is built, and refuses to start where the
+# system's pages are larger. ARM servers and NAS run kernels with 4, 16 or
+# 64 KiB pages: build for the largest, which works on all of them.
+[env]
+AARCH64_UNKNOWN_LINUX_GNU_JEMALLOC_SYS_WITH_LG_PAGE = "16"

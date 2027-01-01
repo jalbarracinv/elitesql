@@ -13,13 +13,21 @@ path = "src/main.rs"
 # Test-only: arms `ELITESQL_FAULT` in the engine and enables the sidecar's
 # `__test_panic` op. Never enabled in published builds.
 fault-injection = ["elitesql-core/fault-injection"]
+mimalloc = ["dep:mimalloc"]
 
 [dependencies]
 elitesql-core = { path = "../elitesql-core" }
+mimalloc = { version = "3.7.3", optional = true }
 serde_json = "1"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# The server's allocator on Linux; see src/allocator.rs.
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+tikv-jemallocator = "0.8"
+tikv-jemalloc-sys = "0.8"
+tikv-jemalloc-ctl = { version = "0.8", features = ["stats"] }
 
 [dev-dependencies]
 tempfile = "3"
