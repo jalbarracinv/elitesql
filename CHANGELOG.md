@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.0-beta.14 (`0.2.0b14` on PyPI) — 2027-01-01
 
 The Linux server returns the memory it is not using. No client change is
 needed, results are the same, and so is the file format.

@@ -4,7 +4,7 @@
 
 # EliteSQL
 
-> **Beta release `0.2.0-beta.13` (`0.2.0b13` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: an `IN` list on an indexed column reads only the rows it names. Minor API refinements may still occur before 1.0.
+> **Beta release `0.2.0-beta.14` (`0.2.0b14` on PyPI)** — Core engine, native PyO3 Python extension, `asyncio` clients, and bundled `elitesql` CLI/sidecar are ready for production evaluation. New in this beta: the Linux server returns the memory it is not using. Minor API refinements may still occur before 1.0.
 
 > **A tiny operational database for AI-native apps.**
 > Records, SQL, concurrent durable transactions, BM25, and native HNSW in one `pip install`.
@@ -82,6 +82,7 @@ db = EliteSQL("app.esql")
 | Beta 0.2.0-beta.11 | Ranges on an indexed `int`, `timestamp`, `date` or `time` column use the index | Complete |
 | Beta 0.2.0-beta.12 | Cheaper whole-table reads | Complete |
 | Beta 0.2.0-beta.13 | `IN` lists use the index | Complete |
+| Beta 0.2.0-beta.14 | The Linux server returns unused memory; lighter backups | Complete |
 
 Verification covers Rust and doc tests (MVCC, recovery, sorted bulk loading, bounded-memory execution,
 compaction, salvage, backup/restore, randomized model, SQL and parameter suites,
